@@ -121,6 +121,7 @@ async def fetch_greenhouse_jobs(board_token: str) -> tuple[list[dict], list[dict
                 "job_url": job.get("absolute_url"),
                 "apply_url": job.get("absolute_url"),
                 "source_provider": "GREENHOUSE",
+                "posted_at_precision": "datetime",
             })
         except Exception as e:
             logger.warning(f"Error normalizing Greenhouse job {job.get('id')}: {e}")
@@ -190,6 +191,7 @@ async def fetch_lever_jobs(site_slug: str) -> tuple[list[dict], list[dict], bool
                 "job_url": hosted_url,
                 "apply_url": hosted_url,  # Always open the JD page
                 "source_provider": "LEVER",
+                "posted_at_precision": "datetime",
             })
         except Exception as e:
             logger.warning(f"Error normalizing Lever job {job.get('id')}: {e}")
@@ -254,6 +256,7 @@ async def fetch_ashby_jobs(board_name: str) -> tuple[list[dict], list[dict], boo
                 "job_url": job_url,
                 "apply_url": job_url,  # Always open the JD page
                 "source_provider": "ASHBY",
+                "posted_at_precision": "datetime",
             })
         except Exception as e:
             logger.warning(f"Error normalizing Ashby job {job.get('id')}: {e}")
@@ -429,6 +432,7 @@ async def fetch_workday_jobs(board_token: str) -> tuple[list[dict], list[dict], 
                     "job_url": clean_url,
                     "apply_url": clean_url,
                     "source_provider": "WORKDAY",
+                    "posted_at_precision": "date",
                 })
             except Exception as e:
                 logger.warning(f"Error normalizing Workday job {job.get('externalPath')}: {e}")
@@ -587,6 +591,7 @@ async def fetch_amazon_jobs(board_token: str) -> tuple[list[dict], list[dict], b
                 "job_url": clean_url,
                 "apply_url": clean_url,
                 "source_provider": "AMAZON",
+                "posted_at_precision": "date",
             })
         except Exception as e:
             logger.warning(f"Error normalizing Amazon job {job.get('id_icims')}: {e}")
@@ -739,6 +744,7 @@ async def fetch_apple_jobs(board_token: str) -> tuple[list[dict], list[dict], bo
                 "job_url": clean_url,
                 "apply_url": clean_url,
                 "source_provider": "APPLE",
+                "posted_at_precision": "datetime",
             })
         except Exception as e:
             logger.warning(f"Error normalizing Apple job {job.get('id')}: {e}")
@@ -894,6 +900,7 @@ async def fetch_google_jobs(board_token: str) -> tuple[list[dict], list[dict], b
                 "job_url": clean_url,
                 "apply_url": apply_url,
                 "source_provider": "GOOGLE",
+                "posted_at_precision": "datetime",
             })
         except Exception as e:
             logger.warning(f"Error normalizing Google job: {e}")

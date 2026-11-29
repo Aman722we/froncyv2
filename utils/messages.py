@@ -678,22 +678,15 @@ def _render_job_line(i: int, job: dict, user: dict, plan: str, applied: bool = F
     posted = ""
     posted_raw = job.get("posted_at") or job.get("posted_time")
     if posted_raw:
-        from datetime import datetime, timezone
-        try:
-            if isinstance(posted_raw, str):
-                dt = datetime.fromisoformat(posted_raw.replace('Z', '+00:00'))
-            else:
-                dt = posted_raw
-            diff = datetime.now(timezone.utc) - dt
-            hours = int(diff.total_seconds() / 3600)
-            if hours < 1:
-                posted = "⏰ Just now"
-            elif hours < 24:
-                posted = f"⏰ {hours}h ago"
-            else:
-                posted = f"⏰ {hours // 24}d ago"
-        except Exception:
-            pass
+        from utils.helpers import format_job_freshness
+        fresh_txt = format_job_freshness(
+            posted_raw,
+            first_seen_at=job.get("first_seen_at"),
+            precision=job.get("posted_at_precision"),
+            source_provider=job.get("source_provider"),
+            short=True,
+        )
+        posted = f"⏰ {escape_md(fresh_txt)}"
 
     line = f"{num}  *{title}* \\- {company}\n"
     if applied:
@@ -906,20 +899,14 @@ def job_detail_message(job: dict, plan: str = "free", user: dict = None, hr_repl
     posted_raw = job.get("posted_time") or job.get("posted_at")
     posted_str = ""
     if posted_raw:
-        from datetime import datetime, timezone
-        try:
-            if isinstance(posted_raw, str):
-                dt = datetime.fromisoformat(posted_raw.replace('Z', '+00:00'))
-            else:
-                dt = posted_raw
-            days = (datetime.now(timezone.utc) - dt).days
-            if days == 0:
-                posted_str = "⏰ Posted Today\n"
-            else:
-                posted_str = f"⏰ Posted {days}d ago\n"
-        except Exception:
-            # Fallback if parsing fails
-            posted_str = f"⏰ Posted {escape_md(str(posted_raw))}\n"
+        from utils.helpers import format_job_freshness
+        fresh_txt = format_job_freshness(
+            posted_raw,
+            first_seen_at=job.get("first_seen_at"),
+            precision=job.get("posted_at_precision"),
+            source_provider=job.get("source_provider"),
+        )
+        posted_str = f"⏰ {escape_md(fresh_txt)}\n"
 
     raw_url = job.get("url", "") or ""
     url = raw_url.strip() if raw_url.strip().startswith("http") else ""

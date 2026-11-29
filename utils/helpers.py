@@ -225,3 +225,81 @@ def get_base_url() -> str:
         raw = f"https://{raw}"
     parsed = urlparse(raw.rstrip("/"))
     return f"{parsed.scheme}://{parsed.netloc}"
+
+
+DATETIME_PROVIDERS = frozenset({"GREENHOUSE", "LEVER", "ASHBY", "APPLE", "GOOGLE"})
+
+
+def format_job_freshness(
+    posted_at,
+    first_seen_at=None,
+    precision: str | None = None,
+    source_provider: str | None = None,
+    now_utc=None,
+    short: bool = False,
+) -> str:
+    """
+    Single authoritative freshness formatter across Instant Alerts, Weekly Samples, and Digest.
+    Returns raw unescaped text (caller escapes once with escape_md() for MarkdownV2).
+    """
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+
+    def _to_utc(val):
+        if val is None:
+            return None
+        if isinstance(val, str):
+            try:
+                val = datetime.fromisoformat(val.replace("Z", "+00:00"))
+            except Exception:
+                return None
+        if val.tzinfo is None:
+            val = val.replace(tzinfo=timezone.utc)
+        return val
+
+    posted_utc = _to_utc(posted_at)
+    if posted_utc is None:
+        return "Detected just now"
+
+    seen_utc = _to_utc(first_seen_at)
+    if precision in ("date", "datetime"):
+        effective_precision = precision
+    elif (source_provider or "").upper() in DATETIME_PROVIDERS:
+        effective_precision = "datetime"
+    else:
+        effective_precision = "date"
+
+    if effective_precision == "date":
+        posted_ist = posted_utc.astimezone(ist)
+        now_ist = now_utc.astimezone(ist)
+        is_recent_discovery = (
+            seen_utc is not None and 0 <= (now_utc - seen_utc).total_seconds() <= 7200
+        )
+
+        if posted_ist.date() == now_ist.date():
+            base = "Today" if short else "Posted Today"
+        else:
+            date_label = f"{posted_ist.strftime('%b')} {posted_ist.day}"
+            base = date_label if short else f"Posted {date_label}"
+
+        if is_recent_discovery and not short:
+            return f"{base} · detected just now"
+        return base
+
+    mins_ago = max(0, int((now_utc - posted_utc).total_seconds() / 60))
+    if mins_ago < 60:
+        rel = f"{mins_ago} min ago" if mins_ago > 0 else "just now"
+    elif mins_ago < 24 * 60:
+        rel = f"{mins_ago // 60}h ago"
+    else:
+        rel = f"{mins_ago // (24 * 60)}d ago"
+
+    if short:
+        return "Just now" if rel == "just now" else rel
+    return f"Posted {rel}" if rel != "just now" else "Posted just now"

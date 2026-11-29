@@ -205,6 +205,9 @@ async def _save_career_job(normalized_job: dict, source: dict) -> tuple[int | No
     elif clean_job_url.endswith("/application/"):
         clean_job_url = clean_job_url[:-13]
 
+    precision = normalized_job.get("posted_at_precision") or (
+        "datetime" if provider in ("GREENHOUSE", "LEVER", "ASHBY", "APPLE", "GOOGLE") else "date"
+    )
     pool = get_pool()
     async with pool.acquire() as conn:
         now = datetime.now(timezone.utc)
@@ -217,7 +220,7 @@ async def _save_career_job(normalized_job: dict, source: dict) -> tuple[int | No
                 source_type, source_provider, source_external_id,
                 first_seen_at, description, salary,
                 max_yoe, role_category, role_summary, workplace_type, is_fresher_friendly,
-                has_verified_pub_date, company_id
+                has_verified_pub_date, company_id, posted_at_precision
             ) VALUES (
                 $1, $2, $3, $4,
                 'fulltime', $10, $11, '{}',
@@ -225,7 +228,7 @@ async def _save_career_job(normalized_job: dict, source: dict) -> tuple[int | No
                 'CAREER_PAGE', $6, $7,
                 $8, $9, $12,
                 $13, $14, $15, $16, $17,
-                $18, $19
+                $18, $19, $20
             )
             ON CONFLICT (source_provider, source_external_id) WHERE source_external_id IS NOT NULL DO NOTHING
             RETURNING id
@@ -248,7 +251,8 @@ async def _save_career_job(normalized_job: dict, source: dict) -> tuple[int | No
             extracted_workplace,
             extracted_fresher_friendly,
             has_verified_pub_date,
-            source.get("company_id")
+            source.get("company_id"),
+            precision
         )
         if row:
             from db.manual_jobs import invalidate_jobs_cache
@@ -383,6 +387,82 @@ async def sync_one_source(source: dict) -> dict:
     return summary
 
 
+_SENIOR_LEADING_RE = re.compile(
+    r"^(?:senior|sr\.?|staff|principal|lead|director)(?:\s+|$)",
+    re.IGNORECASE,
+)
+_SENIOR_ALLOWLIST = (
+    "lead generation",
+    "staff augmentation",
+    "staff accountant",
+    "principal component",
+    "senior executive assistant",
+    "director's assistant",
+)
+_NON_CODING_CREATIVE_RE = re.compile(
+    r"\b(?:motion\s+graphic|video\s+editor|graphic\s+designer|3d\s+artist|gen\s+ai\s+artist|animator|copywriter)\b",
+    re.IGNORECASE,
+)
+_EXP_LEVEL_MAP = {"0": 0, "1": 1, "2": 2, "2_plus": 2, "3_5": 3, "5_plus": 5, "5+": 5}
+
+
+def _parse_user_yoe(raw_exp) -> int | None:
+    """Safely map user experience_level to integer YOE; returns None if unknown."""
+    if raw_exp is None:
+        return None
+    val = str(raw_exp).strip().lower()
+    if not val:
+        return None
+    if val.isdigit():
+        return int(val)
+    return _EXP_LEVEL_MAP.get(val)
+
+
+def should_suppress_push_alert(
+    user: dict,
+    job: dict,
+    match: dict,
+    u_follows: set[int] | None = None,
+) -> str | None:
+    """
+    RFC-012 push-only quality gate (does NOT affect Daily Feed or Browse):
+    1. YOE gap gate for <= 1 YOE users (blocks min_yoe >= user_yoe + 3, or leading senior title
+       only when min_yoe is None), unless followed company with skill_pct >= 75.
+    2. Narrow non-coding creative/media title filter for resolved engineering streams.
+    Returns suppression reason string if blocked, else None.
+    """
+    title_raw = (job.get("title") or "").strip()
+    title_lower = title_raw.lower()
+    follows = u_follows or set()
+    job_cid = job.get("company_id")
+    skill_pct = match.get("skill_pct", 0)
+    has_follow_override = bool(job_cid and job_cid in follows and skill_pct >= 75)
+
+    # 1. YOE Gate (for junior/fresher users <= 1 YOE)
+    user_yoe = _parse_user_yoe(user.get("experience_level"))
+    if user_yoe is not None and user_yoe <= 1:
+        min_yoe = job.get("min_yoe")
+        if min_yoe is not None:
+            if (min_yoe - user_yoe) >= 3 and not has_follow_override:
+                return f"yoe_gap({min_yoe}>={user_yoe}+3)"
+        else:
+            # Title seniority check ONLY when min_yoe is unknown (None)
+            if _SENIOR_LEADING_RE.match(title_raw):
+                if not any(exc in title_lower for exc in _SENIOR_ALLOWLIST) and not has_follow_override:
+                    return "senior_title_unknown_yoe"
+
+    # 2. Non-coding creative/media title filter for engineering streams
+    raw_role = user.get("role_pref")
+    if raw_role:
+        from utils.constants import resolve_user_stream
+        stream = resolve_user_stream(raw_role, user.get("skills") or []).get("stream", "other")
+        if stream not in ("other", "design"):
+            if _NON_CODING_CREATIVE_RE.search(title_raw):
+                return "non_coding_creative_title"
+
+    return None
+
+
 async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
     """
     For each newly discovered career-page job, find matching PRO users
@@ -482,6 +562,7 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
             u_follows = all_user_follows.get(uid, set())
 
             matched_items = []
+            suppressed_count = 0
             for job in eligible_jobs:
                 if not is_job_visible_to_user(user, job, u_mutes, u_follows, context="instant", now_utc=now_utc):
                     continue
@@ -499,6 +580,12 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                         threshold = 40
 
                 if score >= threshold:
+                    suppress_reason = should_suppress_push_alert(user, job, match, u_follows)
+                    if suppress_reason:
+                        suppressed_count += 1
+                        if suppressed_count <= 5:
+                            logger.info(f"[AlertGate] Suppressed job #{job.get('id')} for user {uid}: reason={suppress_reason}")
+                        continue
                     matched_items.append((job, score, match))
 
             if not matched_items:
@@ -553,15 +640,14 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
             # --- STANDARD SINGLE-JOB ALERTS (<=5 jobs) ---
             for job, score, _ in matched_items:
                 job_id = job["id"]
-                posted = job.get("posted_at")
-                if posted:
-                    if posted.tzinfo is None:
-                        posted = posted.replace(tzinfo=timezone.utc)
-                    mins_ago = int((now_utc - posted).total_seconds() / 60)
-                    if mins_ago < 0: mins_ago = 0
-                    freshness = f"{mins_ago} min ago" if mins_ago < 60 else f"{mins_ago // 60}h ago"
-                else:
-                    freshness = "just now"
+                from utils.helpers import format_job_freshness
+                freshness = format_job_freshness(
+                    job.get("posted_at"),
+                    first_seen_at=job.get("first_seen_at"),
+                    precision=job.get("posted_at_precision"),
+                    source_provider=job.get("source_provider"),
+                    now_utc=now_utc,
+                )
 
                 title = escape_md(job.get("title", "New Job"))
                 company = escape_md(job.get("company", "Unknown"))
@@ -638,7 +724,7 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                     f"{skills_line}"
                     f"🎯 *{score}% Match*\n\n"
                     f"⚡ Direct from company careers\n"
-                    f"🕐 Posted {escape_md(freshness)}"
+                    f"🕐 {escape_md(freshness)}"
                 )
 
                 u_id = user.get("telegram_id")
@@ -729,6 +815,10 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                     m = compute_manual_job_match(f_user, job)
                     s = m.get("score", 0)
                     if s >= 80:
+                        suppress_reason = should_suppress_push_alert(f_user, job, m, f_follows)
+                        if suppress_reason:
+                            logger.info(f"[AlertGate] Suppressed sample job #{job.get('id')} for user {f_uid}: reason={suppress_reason}")
+                            continue
                         is_followed = (job.get("company_id") in f_follows)
                         effective = s + (8 if is_followed else 0)
                         if effective > best_effective_score:
@@ -759,15 +849,14 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                 company = escape_md(best_job.get("company", "Unknown"))
                 job_url = best_job.get("url", "")
 
-                posted = best_job.get("posted_at")
-                if posted:
-                    if posted.tzinfo is None:
-                        posted = posted.replace(tzinfo=timezone.utc)
-                    mins_ago = int((now_utc - posted).total_seconds() / 60)
-                    if mins_ago < 0: mins_ago = 0
-                    freshness = f"{mins_ago} min ago" if mins_ago < 60 else f"{mins_ago // 60}h ago"
-                else:
-                    freshness = "just now"
+                from utils.helpers import format_job_freshness
+                freshness = format_job_freshness(
+                    best_job.get("posted_at"),
+                    first_seen_at=best_job.get("first_seen_at"),
+                    precision=best_job.get("posted_at_precision"),
+                    source_provider=best_job.get("source_provider"),
+                    now_utc=now_utc,
+                )
 
                 min_yoe = best_job.get("min_yoe") or 0
                 max_yoe = best_job.get("max_yoe")
@@ -826,7 +915,7 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                     f"{salary_line}"
                     f"{skills_line}"
                     f"🎯 *{best_score}% Match*\n\n"
-                    f"⚡ Direct from company careers • Posted {escape_md(freshness)}\n"
+                    f"⚡ Direct from company careers • {escape_md(freshness)}\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                     f"💎 *Pro members get instant drops like this for every opening.*\n"
                     f"_This high\\-match weekly sample is on us!_"
