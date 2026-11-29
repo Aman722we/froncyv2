@@ -388,6 +388,15 @@ async def init_db() -> asyncpg.Pool:
             await conn.execute("ALTER TABLE manual_jobs ADD COLUMN IF NOT EXISTS skills_attempted_at TIMESTAMPTZ;")
             # Track whether job had a genuine publish timestamp from ATS (RFC-001 v2 alert safety)
             await conn.execute("ALTER TABLE manual_jobs ADD COLUMN IF NOT EXISTS has_verified_pub_date BOOLEAN DEFAULT TRUE;")
+            await conn.execute("ALTER TABLE manual_jobs ADD COLUMN IF NOT EXISTS posted_at_precision TEXT;")
+            await conn.execute(
+                "UPDATE manual_jobs SET posted_at_precision = 'datetime' "
+                "WHERE posted_at_precision IS NULL AND source_provider IN ('GREENHOUSE', 'LEVER', 'ASHBY', 'APPLE', 'GOOGLE');"
+            )
+            await conn.execute(
+                "UPDATE manual_jobs SET posted_at_precision = 'date' "
+                "WHERE posted_at_precision IS NULL;"
+            )
         except Exception as e:
             logger.warning(f"Failed to apply career_sources migrations: {e}")
 
