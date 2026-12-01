@@ -321,11 +321,15 @@ async def view_job_detail(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     
     from_saved = False
     from_daily = False
+    from_onb = False
     if data_parts[-1] == "saved":
         from_saved = True
         job_id = int(data_parts[-2])
     elif data_parts[-1] == "daily":
         from_daily = True
+        job_id = int(data_parts[-2])
+    elif data_parts[-1] == "onb":
+        from_onb = True
         job_id = int(data_parts[-2])
     else:
         job_id = int(data_parts[-1])
@@ -337,10 +341,14 @@ async def view_job_detail(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     else:
         job = await get_job_by_id(job_id)
 
-    if not job:
+    if not job or (from_onb and not job.get("is_active", True)):
+        back_btn = InlineKeyboardButton(
+            "💼 Browse Daily Feed" if from_onb else "🔙 Back to Jobs",
+            callback_data="menu_daily" if from_onb else "menu_jobs",
+        )
         await query.edit_message_text(
             messages.error_job_not_found(),
-            reply_markup=keyboards.InlineKeyboardMarkup([[keyboards.InlineKeyboardButton("🔙 Back to Jobs", callback_data="menu_jobs")]]),
+            reply_markup=keyboards.InlineKeyboardMarkup([[back_btn]]),
             parse_mode="MarkdownV2"
         )
         return
@@ -367,6 +375,10 @@ async def view_job_detail(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     # User actually clicked to view the job, so mark it permanently seen
     from db.manual_jobs import mark_jobs_seen
     await mark_jobs_seen(user_id, [job_id], bot_id=bot_id)
+    if from_onb:
+        logger.info(
+            f"[OnbPreviewClick] user={user_id} bot={bot_id} action=view source=onb_preview job_id={job_id}"
+        )
     plan = get_effective_plan(user)
     user_skills = user.get("skills", [])
     user_exp = user.get("experience_level", "0")
@@ -414,7 +426,7 @@ async def view_job_detail(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     except Exception:
         pass
 
-    kb = keyboards.job_detail_keyboard(job, plan=plan, score=score, from_saved=from_saved, from_daily=from_daily, user_id=user_id, apply_smart_locked=_as_locked, is_applied=_is_applied, hr_granted=hr_completed)
+    kb = keyboards.job_detail_keyboard(job, plan=plan, score=score, from_saved=from_saved, from_daily=from_daily, from_onb=from_onb, user_id=user_id, apply_smart_locked=_as_locked, is_applied=_is_applied, hr_granted=hr_completed)
 
     is_revisit = query.data.startswith("revisit_")
 

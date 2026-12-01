@@ -805,11 +805,24 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                 # Find single highest-scoring match >= 80% (RFC-004 visibility & tie-break)
                 f_mutes = all_user_mutes.get(f_uid, set())
                 f_follows = all_user_follows.get(f_uid, set())
+                f_bot_id = f_user.get("bot_id", 1)
+
+                from db.manual_jobs import get_recently_sent_jobs
+                recently_sent = set(
+                    await get_recently_sent_jobs(
+                        f_uid,
+                        days=7,
+                        bot_id=f_bot_id,
+                        include_sources=("feed", "onb_preview"),
+                    )
+                )
 
                 best_job = None
                 best_score = 0
                 best_effective_score = 0
                 for job in eligible_jobs:
+                    if job.get("id") in recently_sent:
+                        continue
                     if not is_job_visible_to_user(f_user, job, f_mutes, f_follows, context="sample", now_utc=now_utc):
                         continue
                     m = compute_manual_job_match(f_user, job)

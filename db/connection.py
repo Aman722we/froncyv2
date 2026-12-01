@@ -77,6 +77,8 @@ async def init_db() -> asyncpg.Pool:
             """)
             await conn.execute("ALTER TABLE jobs_sent_log ADD COLUMN IF NOT EXISTS bot_id INT DEFAULT 1;")
             await conn.execute("UPDATE jobs_sent_log SET bot_id = 1 WHERE bot_id IS NULL;")
+            await conn.execute("ALTER TABLE jobs_sent_log ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'feed';")
+            await conn.execute("UPDATE jobs_sent_log SET source = 'feed' WHERE source IS NULL;")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_sent_log_user_bot ON jobs_sent_log (telegram_id, bot_id, sent_at DESC);")
         except Exception as e:
             logger.warning(f"Failed to apply constraint/seen_jobs migrations: {e}")

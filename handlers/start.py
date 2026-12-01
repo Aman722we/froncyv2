@@ -852,43 +852,102 @@ async def _complete_onboarding(
         logger.warning(f"Failed to load tracked companies info for onboarding complete: {e}")
 
     bot_name = (context.bot.first_name or "Froncy") if context and context.bot else "Froncy"
+    trial_expires_at = None
     if getattr(settings, "ENABLE_FREE_TRIAL", True):
         trial_expires_at = await start_trial(user_id, db_pool, bot_id=bot_id)
-        msg = messages.trial_activated_message(trial_expires_at, bot_name=bot_name)
-        kb = keyboards.onboarding_complete_keyboard(
-            tracked_url=tracked_url, tracked_count=tracked_count, bot_name=bot_name
+
+    # Read freshly persisted user profile (not stale in-memory onboarding state)
+    saved_user = await get_user(user_id, bot_id=bot_id) or {}
+    if trial_expires_at and not saved_user.get("trial_expires_at"):
+        saved_user["trial_expires_at"] = trial_expires_at
+        saved_user["is_trial"] = True
+        saved_user["plan"] = "trial"
+
+    from utils.helpers import get_effective_plan
+    from db.manual_jobs import get_onboarding_preview_jobs, log_jobs_sent
+    import asyncio
+
+    effective_plan = get_effective_plan(saved_user)
+    if effective_plan == "trial" and not trial_expires_at:
+        trial_expires_at = saved_user.get("trial_expires_at")
+    notify_alerts = bool(saved_user.get("notify_instant_alerts", True))
+
+    pricing = {"current_price": None}
+    preview = {"jobs": [], "buckets": (0, 0, 0), "header_mode": "empty"}
+    try:
+        pricing_res, preview_res = await asyncio.gather(
+            get_current_pricing(db_pool),
+            get_onboarding_preview_jobs(saved_user, bot_id=bot_id),
         )
-    else:
-        # Free plan completion with immediate Pro upgrade option (no trial experiment)
-        count_str = f"{tracked_count}" if tracked_count else "curated"
-        msg = (
-            "🎉 *Your profile setup is complete\!*\n\n"
-            "You are on the *Free Plan* with access to our daily curated job feed\.\n\n"
-            "⚡ *Want automated alerts?*\n"
-            f"Upgrade to *Pro* to have {escape_md(bot_name)} monitor {escape_md(count_str)} company career pages on an hourly crawl "
-            "and alert you on Telegram as matching jobs drop\."
-        )
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-        rows = [
-            [InlineKeyboardButton("💎 Upgrade to Pro (₹99/mo)", callback_data="upgrade_pro")],
-            [
-                InlineKeyboardButton("💼 Browse Daily Feed", callback_data="menu_jobs"),
-                InlineKeyboardButton("🔙 Main Menu", callback_data="back_menu"),
-            ],
-        ]
-        if tracked_url:
-            btn_label = (
-                f"📋 Tracked Companies by {bot_name} ({tracked_count})"
-                if tracked_count
-                else f"📋 Tracked Companies by {bot_name}"
+        if isinstance(pricing_res, dict):
+            pricing = pricing_res
+        if isinstance(preview_res, dict):
+            preview = preview_res
+    except Exception as e:
+        logger.warning(f"Failed to load onboarding preview for user {user_id}: {e}")
+
+    preview_jobs = preview.get("jobs") or []
+    b1, b3, b7 = preview.get("buckets") or (0, 0, 0)
+    header_mode = preview.get("header_mode") or "empty"
+
+    if preview_jobs:
+        try:
+            await log_jobs_sent(
+                user_id,
+                [j["id"] for j in preview_jobs],
+                bot_id=bot_id,
+                source="onb_preview",
             )
-            rows.append([InlineKeyboardButton(btn_label, url=tracked_url)])
-        kb = InlineKeyboardMarkup(rows)
+        except Exception as e:
+            logger.warning(f"Failed to log onboarding preview jobs for user {user_id}: {e}")
+
+    logger.info(
+        f"[OnbPreview] user={user_id} bot={bot_id} shown={len(preview_jobs)} "
+        f"buckets={b1},{b3},{b7} header={header_mode} plan={effective_plan}"
+    )
+
+    msg = messages.onboarding_preview_message(
+        jobs=preview_jobs,
+        header_mode=header_mode,
+        plan=effective_plan,
+        pricing=pricing,
+        trial_expires_at=trial_expires_at,
+        notify_instant_alerts=notify_alerts,
+        tracked_count=tracked_count,
+        bot_name=bot_name,
+    )
+    kb = keyboards.onboarding_preview_keyboard(
+        jobs=preview_jobs,
+        plan=effective_plan,
+        upgrade_price=pricing.get("current_price"),
+        tracked_url=tracked_url,
+        tracked_count=tracked_count,
+        bot_name=bot_name,
+    )
 
     if query:
-        await query.edit_message_text(msg, reply_markup=kb, parse_mode="MarkdownV2")
-    else:
-        await update.message.reply_text(msg, reply_markup=kb, parse_mode="MarkdownV2")
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+    if context and getattr(context, "bot", None):
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=msg,
+            reply_markup=kb,
+            parse_mode="MarkdownV2",
+            disable_notification=True,
+            disable_web_page_preview=True,
+        )
+    elif update.message:
+        await update.message.reply_text(
+            msg,
+            reply_markup=kb,
+            parse_mode="MarkdownV2",
+            disable_notification=True,
+            disable_web_page_preview=True,
+        )
 
     # 🔔 Notify admin — user finished onboarding
     import html

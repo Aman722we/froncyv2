@@ -146,6 +146,42 @@ def onboarding_complete_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
+def onboarding_preview_keyboard(
+    jobs: list[dict],
+    plan: str = "free",
+    upgrade_price: int | None = None,
+    tracked_url: str | None = None,
+    tracked_count: int | None = None,
+    bot_name: str = "Froncy",
+) -> InlineKeyboardMarkup:
+    """Compact keyboard for the post-onboarding 3-job live preview card."""
+    rows = []
+    if jobs:
+        rows.append([
+            InlineKeyboardButton(f"👁 View #{idx}", callback_data=f"manual_view_{job['id']}_onb")
+            for idx, job in enumerate(jobs[:3], 1)
+        ])
+
+    if plan == "free":
+        price_suffix = f" (₹{upgrade_price}/mo)" if upgrade_price else ""
+        rows.append([InlineKeyboardButton(f"💎 Upgrade to Pro{price_suffix}", callback_data="upgrade_pro")])
+
+    rows.append([
+        InlineKeyboardButton("💼 Browse Daily Feed", callback_data="menu_daily"),
+        InlineKeyboardButton("🔙 Main Menu", callback_data="back_menu"),
+    ])
+
+    if tracked_url:
+        label = (
+            f"📋 Tracked Companies by {bot_name} ({tracked_count})"
+            if tracked_count
+            else f"📋 Tracked Companies by {bot_name}"
+        )
+        rows.append([InlineKeyboardButton(label, url=tracked_url)])
+
+    return InlineKeyboardMarkup(rows)
+
+
 # ──────────────────────────────────────────────
 # Main Menu
 # ──────────────────────────────────────────────
@@ -330,7 +366,7 @@ def filter_menu_keyboard(filters: dict) -> InlineKeyboardMarkup:
     ])
 
 
-def job_detail_keyboard(job: dict, plan: str, score: int = -1, from_saved: bool = False, from_daily: bool = False, user_id: int | None = None, apply_smart_locked: bool = False, is_applied: bool = False, hr_granted: bool = False) -> InlineKeyboardMarkup:
+def job_detail_keyboard(job: dict, plan: str, score: int = -1, from_saved: bool = False, from_daily: bool = False, from_onb: bool = False, user_id: int | None = None, apply_smart_locked: bool = False, is_applied: bool = False, hr_granted: bool = False) -> InlineKeyboardMarkup:
     """Actions for a single job detail view.
     Layout:
         Row 1: [Cover Letter]
@@ -353,6 +389,8 @@ def job_detail_keyboard(job: dict, plan: str, score: int = -1, from_saved: bool 
         src = "daily_feed"
     elif from_saved:
         src = "saved_jobs"
+    elif from_onb:
+        src = "onb_preview"
     else:
         src = "browse_jobs"
 
@@ -383,6 +421,9 @@ def job_detail_keyboard(job: dict, plan: str, score: int = -1, from_saved: bool 
     elif from_daily:
         back_cb = "menu_daily"
         back_label = "⬅️ Back to Feed"
+    elif from_onb:
+        back_cb = "menu_daily"
+        back_label = "⬅️ Back to Daily Feed"
     else:
         back_cb = "menu_jobs"
         back_label = "⬅️ Back to Jobs"
