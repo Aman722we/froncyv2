@@ -148,20 +148,26 @@ def onboarding_complete_keyboard(
 
 def onboarding_preview_keyboard(
     jobs: list[dict],
+    **kwargs,
+) -> InlineKeyboardMarkup | None:
+    """View #1..#3 buttons attached to post-onboarding preview message 1."""
+    if not jobs:
+        return None
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(f"View #{idx}", callback_data=f"manual_view_{job['id']}_onb")
+        for idx, job in enumerate(jobs[:3], 1)
+    ]])
+
+
+def onboarding_plan_actions_keyboard(
     plan: str = "free",
     upgrade_price: int | None = None,
     tracked_url: str | None = None,
     tracked_count: int | None = None,
     bot_name: str = "Froncy",
 ) -> InlineKeyboardMarkup:
-    """Compact keyboard for the post-onboarding 3-job live preview card."""
+    """Action keyboard attached to post-onboarding plan status message 2."""
     rows = []
-    if jobs:
-        rows.append([
-            InlineKeyboardButton(f"👁 View #{idx}", callback_data=f"manual_view_{job['id']}_onb")
-            for idx, job in enumerate(jobs[:3], 1)
-        ])
-
     if plan == "free":
         price_suffix = f" (₹{upgrade_price}/mo)" if upgrade_price else ""
         rows.append([InlineKeyboardButton(f"💎 Upgrade to Pro{price_suffix}", callback_data="upgrade_pro")])
