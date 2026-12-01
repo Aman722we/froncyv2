@@ -35,7 +35,7 @@ async def _post_init_commands(application: Application) -> None:
     except Exception as e:
         logger.warning(f"Could not set Telegram bot commands: {e}")
 
-from handlers.start import get_start_handler
+from handlers.start import get_start_handler, experience_callback_handler, stale_onboarding_callback
 from handlers.menu import menu_command, back_to_menu, submit_job_link_info_callback
 from handlers.jobs import view_jobs, view_job_detail, save_job_callback, unsave_job_callback, save_manual_job_callback, unsave_manual_job_callback, jobs_filter_menu, handle_filter_toggle, daily_feed_command, remind_me_callback, remind_me_manual_callback, apply_smart_callback, apply_smart_locked_callback
 from handlers.cover_letter import generate_cover_letter_callback, copy_cover_letter, coverletter_menu_handler
@@ -220,6 +220,10 @@ def build_bot(token: str | None = None) -> Application:
     app.add_handler(ChatMemberHandler(_chat_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
 
     app.add_handler(get_start_handler())
+    # Fallback outside ConversationHandler so Step 3 experience buttons still complete onboarding
+    # (and older onboarding buttons never spin forever) after container restarts.
+    app.add_handler(CallbackQueryHandler(experience_callback_handler, pattern=r"^onboard_exp_\d+$"))
+    app.add_handler(CallbackQueryHandler(stale_onboarding_callback, pattern=r"^(onboard_|skill_|skills_done|add_custom_skill)"))
     app.add_handler(get_feedback_handler())
 
     # Main Menu & Active Core Commands

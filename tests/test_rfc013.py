@@ -161,15 +161,15 @@ class TestRFC013ScorerAndRules(unittest.TestCase):
         self.assertNotIn("₹99/mo", free_msg)
         self.assertIn("534", free_msg)
 
-        # Escaping special MarkdownV2 characters in title/company
+        # Escaping special MarkdownV2 characters and stripping leading/trailing whitespace in title/company
         tricky_job = {
-            **_make_job(32, title="C++ / Backend (SDE-1)", company="Acme.ai!", now_utc=self.now),
+            **_make_job(32, title=" C++ / Backend (SDE-1) ", company=" Acme.ai! ", now_utc=self.now),
             "_preview_score": 82,
         }
         empty_msg = onboarding_preview_message([], header_mode="empty", plan="free", pricing={"current_price": 199}, tracked_count=534)
         tricky_msg = onboarding_preview_message([tricky_job], header_mode="live", plan="free", pricing={"current_price": 199}, now_utc=self.now)
-        self.assertIn("C\\+\\+ / Backend \\(SDE\\-1\\)", tricky_msg)
-        self.assertIn("Acme\\.ai\\!", tricky_msg)
+        self.assertIn("*C\\+\\+ / Backend \\(SDE\\-1\\)*", tricky_msg)
+        self.assertIn("*Acme\\.ai\\!*", tricky_msg)
         self.assertIn("No recent high\\-fit matches", empty_msg)
 
         free_kb = onboarding_preview_keyboard([job], plan="free", upgrade_price=199, tracked_url="https://sheet", tracked_count=534)
@@ -315,6 +315,56 @@ class TestRFC013AsyncAndIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["parse_mode"], "MarkdownV2")
         self.assertIn("₹149/mo", kwargs["text"])
         self.assertNotIn("₹99/mo", kwargs["text"])
+
+    async def test_experience_callback_fallback_with_empty_user_data(self):
+        from handlers.start import experience_callback_handler
+        user_db = _make_user(uid=8619554269, plan="free")
+        user_db["is_onboarded"] = False
+
+        query = MagicMock()
+        query.data = "onboard_exp_0"
+        query.answer = AsyncMock()
+        query.edit_message_reply_markup = AsyncMock()
+
+        update = MagicMock()
+        update.callback_query = query
+        update.effective_user.id = 8619554269
+        update.effective_user.first_name = "Shubham"
+        update.effective_user.username = "IamShubhamV2"
+        update.message = None
+
+        context = MagicMock()
+        context.bot_data = {"bot_id": 1}
+        context.user_data = {}  # Simulates lost in-memory ConversationHandler state after restart
+        context.bot = MagicMock()
+        context.bot.first_name = "Froncy"
+        context.bot.send_message = AsyncMock()
+
+        mock_conn = MagicMock()
+        mock_conn.execute = AsyncMock()
+        mock_cm = MagicMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_conn)
+        mock_cm.__aexit__ = AsyncMock(return_value=False)
+        mock_pool = MagicMock()
+        mock_pool.acquire.return_value = mock_cm
+
+        with (
+            patch("handlers.start.get_user", AsyncMock(side_effect=[user_db, {**user_db, "is_onboarded": True}, {**user_db, "is_onboarded": True}])),
+            patch("handlers.start.update_user_profile", AsyncMock()) as mock_update_prof,
+            patch("handlers.start.set_onboarded", AsyncMock()),
+            patch("handlers.start.get_pool", return_value=mock_pool),
+            patch("handlers.start.get_current_pricing", AsyncMock(return_value={"current_price": 99})),
+            patch("handlers.start.notify_admin", AsyncMock()),
+            patch("db.bots.get_tracked_companies_url", AsyncMock(return_value=None)),
+            patch("db.career_sources.get_tracked_companies_summary", AsyncMock(return_value={"count": 534})),
+            patch("db.manual_jobs.get_onboarding_preview_jobs", AsyncMock(return_value={"jobs": [], "buckets": (0, 0, 0), "header_mode": "empty"})),
+            patch("handlers.start.settings.ENABLE_FREE_TRIAL", False),
+        ):
+            await experience_callback_handler(update, context)
+
+        query.answer.assert_awaited_once()
+        mock_update_prof.assert_awaited_once_with(8619554269, bot_id=1, experience_level="0", location_pref="all")
+        context.bot.send_message.assert_awaited_once()
 
 
 if __name__ == "__main__":

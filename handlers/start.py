@@ -533,12 +533,27 @@ async def experience_callback_handler(update: Update, context: ContextTypes.DEFA
     user_id = update.effective_user.id
     bot_id = context.bot_data.get("bot_id", 1)
 
+    existing = await get_user(user_id, bot_id=bot_id)
+    if existing and existing.get("is_onboarded"):
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return ConversationHandler.END
+
     await update_user_profile(user_id, bot_id=bot_id, experience_level=exp_val, location_pref="all")
     context.user_data["experience_level"] = exp_val
     context.user_data["location"] = "all"
 
     has_resume = context.user_data.get("has_resume", False)
     return await _complete_onboarding(update, context, has_resume=has_resume, query=query)
+
+
+async def stale_onboarding_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle orphaned onboarding button clicks if in-memory ConversationHandler state was reset."""
+    query = update.callback_query
+    if query:
+        await query.answer("Session expired — please tap /start to continue.", show_alert=True)
 
 
 async def refresh_user_skills_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -952,20 +967,28 @@ async def _complete_onboarding(
     # 🔔 Notify admin — user finished onboarding
     import html
     
+    admin_skills = skills or saved_user.get("skills") or []
+    admin_loc = location or saved_user.get("location_pref") or "all"
+    admin_exp = exp or saved_user.get("experience_level") or "0"
     first_name_esc = html.escape(user_tg.first_name) if user_tg.first_name else "Unknown"
     username_str = f"@{html.escape(user_tg.username)}" if user_tg.username else "(no username)"
-    skills_str = html.escape(", ".join(skills)) if skills else "none selected"
-    loc_esc = html.escape(str(location))
-    exp_esc = html.escape(str(exp))
+    skills_str = html.escape(", ".join(admin_skills)) if admin_skills else "none selected"
+    loc_esc = html.escape(str(admin_loc))
+    exp_esc = html.escape(str(admin_exp))
     resume_str = "✅ Uploaded" if has_resume else "⏭️ Skipped"
-    role_pref = user_tg.role_pref if hasattr(user_tg, "role_pref") else context.user_data.get("role_pref", "unknown")
+    role_pref = (
+        (user_tg.role_pref if hasattr(user_tg, "role_pref") else None)
+        or context.user_data.get("role_pref")
+        or saved_user.get("role_pref")
+        or "unknown"
+    )
     
     await notify_admin(
         context.bot,
         f"✅ <b>User Onboarded!</b>\n"
         f"👤 {first_name_esc} {username_str}\n"
         f"🆔 ID: <code>{user_id}</code>\n"
-        f"🎯 Stream: {role_pref.capitalize()}\n"
+        f"🎯 Stream: {str(role_pref).capitalize()}\n"
         f"🛠 Skills: {skills_str}\n"
         f"📍 Location: {loc_esc} | Exp: {exp_esc} yrs\n"
         f"📄 Resume: {resume_str}\n"

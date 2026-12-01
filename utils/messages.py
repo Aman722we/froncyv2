@@ -122,8 +122,8 @@ def onboarding_preview_message(
         )
         parts.append(header)
         for idx, job in enumerate(jobs[:3], 1):
-            title = escape_md(job.get("title") or "Role")
-            company = escape_md(job.get("company") or "Company")
+            title = escape_md((job.get("title") or "Role").strip() or "Role")
+            company = escape_md((job.get("company") or "Company").strip() or "Company")
 
             raw_loc = (job.get("location") or "").strip()
             wp = (job.get("workplace_type") or "").strip().title()
