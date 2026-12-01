@@ -13,12 +13,14 @@ from utils.constants import ROLE_KEYWORDS, resolve_user_stream, compute_role_ali
 _JOBS_CACHE_TTL = 60.0  # seconds
 _active_jobs_cache: dict[tuple, tuple[float, list[dict]]] = {}
 _active_count_cache: tuple[float, int] | None = None
+_preview_jobs_cache: tuple[float, list[dict]] | None = None
 
 def invalidate_jobs_cache():
     """Clear in-memory cache when jobs are added, deactivated, or cleaned up."""
-    global _active_jobs_cache, _active_count_cache
+    global _active_jobs_cache, _active_count_cache, _preview_jobs_cache
     _active_jobs_cache.clear()
     _active_count_cache = None
+    _preview_jobs_cache = None
 
 
 async def add_manual_job(data: dict) -> int:
@@ -260,30 +262,58 @@ async def mark_jobs_seen(telegram_id: int, job_ids: list[int], bot_id: int = 1) 
         """
         await conn.executemany(query, [(telegram_id, jid, bot_id) for jid in job_ids])
 
-async def get_recently_sent_jobs(telegram_id: int, days: int = 3, bot_id: int = 1) -> list[int]:
-    """Get jobs sent to this user in the daily feed within the last X days on this bot."""
+async def get_recently_sent_jobs(
+    telegram_id: int,
+    days: int = 3,
+    bot_id: int = 1,
+    include_sources: tuple[str, ...] | None = None,
+) -> list[int]:
+    """Get jobs sent to this user within the last X days on this bot.
+
+    By default, excludes 'onb_preview' entries so onboarding previews do not suppress
+    the user's first Daily Feed or Browse results. Pass include_sources explicitly to
+    query specific log sources (e.g. ('feed', 'onb_preview')).
+    """
     if not telegram_id:
         return []
     pool = get_pool()
     async with pool.acquire() as conn:
-        query = """
-            SELECT DISTINCT job_id FROM jobs_sent_log 
-            WHERE telegram_id = $1 AND bot_id = $2 AND sent_at >= NOW() - INTERVAL '1 day' * $3
-        """
-        rows = await conn.fetch(query, telegram_id, bot_id, days)
+        if include_sources:
+            query = """
+                SELECT DISTINCT job_id FROM jobs_sent_log
+                WHERE telegram_id = $1
+                  AND bot_id = $2
+                  AND sent_at >= NOW() - INTERVAL '1 day' * $3
+                  AND COALESCE(source, 'feed') = ANY($4::text[])
+            """
+            rows = await conn.fetch(query, telegram_id, bot_id, days, list(include_sources))
+        else:
+            query = """
+                SELECT DISTINCT job_id FROM jobs_sent_log
+                WHERE telegram_id = $1
+                  AND bot_id = $2
+                  AND sent_at >= NOW() - INTERVAL '1 day' * $3
+                  AND COALESCE(source, 'feed') <> 'onb_preview'
+            """
+            rows = await conn.fetch(query, telegram_id, bot_id, days)
         return [r["job_id"] for r in rows]
 
-async def log_jobs_sent(telegram_id: int, job_ids: list[int], bot_id: int = 1) -> None:
-    """Log that these jobs were sent in a daily feed to trigger the cooldown on this bot."""
+async def log_jobs_sent(
+    telegram_id: int,
+    job_ids: list[int],
+    bot_id: int = 1,
+    source: str = "feed",
+) -> None:
+    """Log that these jobs were sent to track cooldowns on this bot."""
     if not job_ids or not telegram_id:
         return
     pool = get_pool()
     async with pool.acquire() as conn:
         query = """
-            INSERT INTO jobs_sent_log (telegram_id, job_id, bot_id)
-            VALUES ($1, $2, $3)
+            INSERT INTO jobs_sent_log (telegram_id, job_id, bot_id, source)
+            VALUES ($1, $2, $3, $4)
         """
-        await conn.executemany(query, [(telegram_id, jid, bot_id) for jid in job_ids])
+        await conn.executemany(query, [(telegram_id, jid, bot_id, source) for jid in job_ids])
 
 
 
@@ -375,3 +405,171 @@ async def count_new_jobs_since(since_timestamp) -> dict:
             since_timestamp
         )
         return {"total": int(total or 0), "remote": int(remote or 0)}
+
+
+async def _get_active_career_preview_pool(limit: int = 150) -> list[dict]:
+    """Return up to `limit` active CAREER_PAGE jobs posted in the last 7 days (60s TTL)."""
+    global _preview_jobs_cache
+    now_mono = time.monotonic()
+    if _preview_jobs_cache is not None:
+        ts, cached_rows = _preview_jobs_cache
+        if (now_mono - ts) < _JOBS_CACHE_TTL:
+            return [dict(j) for j in cached_rows]
+
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT * FROM manual_jobs
+            WHERE is_active = TRUE
+              AND source_type = 'CAREER_PAGE'
+              AND posted_at >= NOW() - INTERVAL '7 days'
+            ORDER BY posted_at DESC
+            LIMIT $1
+            """,
+            limit,
+        )
+    fresh_rows = []
+    for r in rows:
+        d = dict(r)
+        d["is_manual"] = True
+        fresh_rows.append(d)
+
+    _preview_jobs_cache = (now_mono, fresh_rows)
+    return [dict(j) for j in fresh_rows]
+
+
+def _score_onboarding_preview_candidates(
+    user: dict,
+    pool_snapshot: list[dict],
+    user_mutes: set[int],
+    user_follows: set[int],
+    now_utc: datetime | None = None,
+    min_score: int = 50,
+    max_results: int = 3,
+) -> dict:
+    """Pure synchronous scorer run in a worker thread on a copied pool snapshot.
+
+    Never mutates input dicts; returns freshly copied job dicts plus bucketing & header metadata.
+    """
+    from datetime import timedelta
+    from utils.messages import compute_manual_job_match
+    from utils.visibility import is_job_visible_to_user
+
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+
+    def _to_utc(ts):
+        if ts is None:
+            return None
+        if isinstance(ts, str):
+            try:
+                ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            except Exception:
+                return None
+        if hasattr(ts, "tzinfo") and ts.tzinfo is None:
+            return ts.replace(tzinfo=timezone.utc)
+        return ts
+
+    bucket_entries: dict[int, list[tuple[int, int, float, dict, float]]] = {0: [], 1: [], 2: []}
+    max_age = timedelta(days=7)
+
+    for job in pool_snapshot:
+        # Strict provenance requirement: no silent fallback if source_type is missing or non-CAREER_PAGE
+        if job.get("source_type") != "CAREER_PAGE":
+            continue
+        if job.get("is_active") is False:
+            continue
+        if not is_job_visible_to_user(user, job, user_mutes, user_follows, context="browse", now_utc=now_utc):
+            continue
+
+        ref_ts = _to_utc(job.get("posted_at")) or _to_utc(job.get("first_seen_at"))
+        if ref_ts is None:
+            continue
+        age_delta = now_utc - ref_ts
+        if age_delta > max_age:
+            continue
+        age_seconds = max(0.0, age_delta.total_seconds())
+
+        if age_seconds <= 86400:
+            bucket = 0
+        elif age_seconds <= 3 * 86400:
+            bucket = 1
+        else:
+            bucket = 2
+
+        match = compute_manual_job_match(user, job)
+        score = int(match.get("score", 0) or 0)
+        if score < min_score:
+            continue
+
+        is_followed = 1 if job.get("company_id") in user_follows else 0
+        job_copy = {**job, "is_manual": True, "_preview_score": score}
+        bucket_entries[bucket].append((score, is_followed, ref_ts.timestamp(), job_copy, age_seconds))
+
+    selected: list[dict] = []
+    bucket_counts = [0, 0, 0]
+    old_count = 0
+
+    for b_idx in (0, 1, 2):
+        candidates = bucket_entries[b_idx]
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        for score, _f, _ts, job_copy, age_seconds in candidates:
+            if len(selected) >= max_results:
+                break
+            selected.append(job_copy)
+            bucket_counts[b_idx] += 1
+            if age_seconds > 3 * 86400:
+                old_count += 1
+        if len(selected) >= max_results:
+            break
+
+    n = len(selected)
+    if n == 0:
+        header_mode = "empty"
+    elif (n >= 2 and old_count >= 2) or (n == 1 and old_count == 1):
+        header_mode = "recent"
+    else:
+        header_mode = "live"
+
+    return {
+        "jobs": selected,
+        "buckets": tuple(bucket_counts),
+        "header_mode": header_mode,
+    }
+
+
+async def get_onboarding_preview_jobs(
+    user: dict,
+    bot_id: int = 1,
+    now_utc: datetime | None = None,
+) -> dict:
+    """Return top 3 fresh-first (<=1d -> <=3d -> <=7d) CAREER_PAGE jobs for post-onboarding preview."""
+    import asyncio
+    from db.company_prefs import get_user_company_prefs
+    from utils.helpers import get_effective_plan
+
+    uid = user.get("telegram_id")
+    effective_plan = get_effective_plan(user)
+    is_pro = effective_plan in ("pro", "trial", "proplus", "premium")
+
+    raw_pool = await _get_active_career_preview_pool(limit=150)
+    # Snapshot list & copies on the event loop before offloading scoring to worker thread
+    pool_snapshot = [dict(j) for j in raw_pool]
+    user_snapshot = dict(user)
+    user_snapshot.setdefault("bot_id", bot_id)
+
+    u_mutes, u_follows = (set(), set())
+    if uid:
+        u_mutes, u_follows = await get_user_company_prefs(uid, is_pro=is_pro)
+
+    return await asyncio.to_thread(
+        _score_onboarding_preview_candidates,
+        user_snapshot,
+        pool_snapshot,
+        set(u_mutes),
+        set(u_follows),
+        now_utc,
+    )

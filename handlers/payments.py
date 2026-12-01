@@ -66,6 +66,19 @@ async def checkout_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await query.answer()
 
     user_id = update.effective_user.id
+    bot_id = context.bot_data.get('bot_id', 1)
+    # Detect upgrade clicks originating from the onboarding preview card
+    try:
+        src_msg = query.message
+        has_onb_btn = any(
+            getattr(btn, "callback_data", "").endswith("_onb")
+            for row in (getattr(getattr(src_msg, "reply_markup", None), "inline_keyboard", None) or [])
+            for btn in row
+        )
+        if has_onb_btn or ("Profile setup complete" in (getattr(src_msg, "text", None) or "")):
+            logger.info(f"[OnbPreviewClick] user={user_id} bot={bot_id} action=upgrade source=onb_preview")
+    except Exception:
+        pass
     db_pool = get_pool()
     pricing = await get_current_pricing(db_pool)
 

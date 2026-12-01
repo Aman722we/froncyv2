@@ -6,6 +6,14 @@ import hashlib
 
 from datetime import datetime, timezone
 
+PAID_PLANS = ("pro", "proplus", "premium")
+
+
+def is_paid_plan(plan: str | None) -> bool:
+    """Return True if the plan string is an active paid tier (excludes free and trial)."""
+    return (plan or "free") in PAID_PLANS
+
+
 def get_effective_plan(user: dict) -> str:
     """Returns effective plan considering trial and subscription expiry."""
     if not user:

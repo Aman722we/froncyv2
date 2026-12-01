@@ -97,6 +97,102 @@ def onboarding_complete(skills: list[str], location: str, has_resume: bool) -> s
     )
 
 
+def onboarding_preview_message(
+    jobs: list[dict],
+    header_mode: str,
+    plan: str = "free",
+    pricing: dict | None = None,
+    trial_expires_at=None,
+    notify_instant_alerts: bool = True,
+    tracked_count: int | None = None,
+    bot_name: str = "Froncy",
+    now_utc=None,
+) -> str:
+    """Compact single-card post-onboarding preview showing up to 3 matched career-page roles."""
+    from utils.helpers import format_job_freshness, is_paid_plan
+
+    count_str = f"{tracked_count}" if tracked_count else "curated"
+    parts = ["🎉 *Profile setup complete\\!*\n"]
+
+    if jobs:
+        header = (
+            "⚡ *Live Openings Matching Your Profile*"
+            if header_mode == "live"
+            else "📋 *Recent Openings Matching Your Profile*"
+        )
+        parts.append(header)
+        for idx, job in enumerate(jobs[:3], 1):
+            title = escape_md(job.get("title") or "Role")
+            company = escape_md(job.get("company") or "Company")
+
+            raw_loc = (job.get("location") or "").strip()
+            wp = (job.get("workplace_type") or "").strip().title()
+            if wp.lower() in ("on-site", "onsite", "in-office"):
+                wp = "On-site"
+            elif wp.lower() in ("remote", "wfh"):
+                wp = "Remote"
+            elif wp.lower() == "hybrid":
+                wp = "Hybrid"
+
+            if not raw_loc:
+                loc_disp = "Remote" if wp == "Remote" else (f"Global ({wp})" if wp else "India")
+            elif wp and wp.lower() not in raw_loc.lower():
+                loc_disp = f"{raw_loc} ({wp})"
+            else:
+                loc_disp = raw_loc
+
+            freshness = format_job_freshness(
+                job.get("posted_at"),
+                first_seen_at=job.get("first_seen_at"),
+                precision=job.get("posted_at_precision"),
+                source_provider=job.get("source_provider"),
+                now_utc=now_utc,
+                short=True,
+            )
+            score = int(job.get("_preview_score", 0) or 0)
+            parts.append(
+                f"{idx}\\. *{title}* @ *{company}*\n"
+                f"   📍 {escape_md(loc_disp)} • 🎯 *{score}%* • 🕒 _{escape_md(freshness)}_"
+            )
+        parts.append("\n_Tap a job below for details \\& apply link\\._")
+    else:
+        parts.append(
+            f"We're monitoring {escape_md(count_str)} company career pages for your profile\\. "
+            "No recent high\\-fit matches landed in the last 7 days — check Daily Feed anytime\\!"
+        )
+
+    parts.append("\n━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+    if is_paid_plan(plan):
+        parts.append(
+            f"💎 *Pro Plan Active* — {escape_md(bot_name)} alerts you on Telegram as matching roles are detected\\."
+        )
+    elif plan == "trial":
+        exp_str = "7 days"
+        if trial_expires_at:
+            try:
+                exp_str = trial_expires_at.strftime("%b %d")
+            except Exception:
+                pass
+        if notify_instant_alerts:
+            parts.append(
+                f"🚀 *Pro Trial Active* \\(until {escape_md(exp_str)}\\) — automated alerts are enabled as matching roles are detected\\."
+            )
+        else:
+            parts.append(
+                f"🚀 *Pro Trial Active* \\(until {escape_md(exp_str)}\\) — automated alerts are paused in Notification Settings\\."
+            )
+    else:
+        price_val = (pricing or {}).get("current_price")
+        price_tag = f" \\({escape_md(f'₹{price_val}/mo')}\\)" if price_val else ""
+        parts.append(
+            "🆓 *Free Plan Active* \\(Daily Curated Feed\\)\n"
+            f"⚡ *Pro{price_tag}* monitors {escape_md(count_str)} career pages & sends alerts as matching roles are detected\\."
+        )
+
+    return "\n".join(parts)
+
+
 # ──────────────────────────────────────────────
 # Main Menu
 # ──────────────────────────────────────────────
