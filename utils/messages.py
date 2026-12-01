@@ -100,19 +100,15 @@ def onboarding_complete(skills: list[str], location: str, has_resume: bool) -> s
 def onboarding_preview_message(
     jobs: list[dict],
     header_mode: str,
-    plan: str = "free",
-    pricing: dict | None = None,
-    trial_expires_at=None,
-    notify_instant_alerts: bool = True,
     tracked_count: int | None = None,
-    bot_name: str = "Froncy",
     now_utc=None,
+    **kwargs,
 ) -> str:
-    """Compact single-card post-onboarding preview showing up to 3 matched career-page roles."""
-    from utils.helpers import format_job_freshness, is_paid_plan
+    """Message 1 of post-onboarding completion: profile saved + up to 3 spaced career-page matches."""
+    from utils.helpers import format_job_freshness
 
     count_str = f"{tracked_count}" if tracked_count else "curated"
-    parts = ["🎉 *Profile setup complete\\!*\n"]
+    parts = ["🎉 *Profile setup complete\\!*"]
 
     if jobs:
         header = (
@@ -154,20 +150,36 @@ def onboarding_preview_message(
                 f"{idx}\\. *{title}* @ *{company}*\n"
                 f"   📍 {escape_md(loc_disp)} • 🎯 *{score}%* • 🕒 _{escape_md(freshness)}_"
             )
-        parts.append("\n_Tap a job below for details \\& apply link\\._")
+        parts.append("_Tap a job below for details \\& apply link\\._")
     else:
         parts.append(
             f"We're monitoring {escape_md(count_str)} company career pages for your profile\\. "
             "No recent high\\-fit matches landed in the last 7 days — check Daily Feed anytime\\!"
         )
 
-    parts.append("\n━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    return "\n\n".join(parts)
+
+
+def onboarding_plan_status_message(
+    plan: str = "free",
+    pricing: dict | None = None,
+    trial_expires_at=None,
+    notify_instant_alerts: bool = True,
+    tracked_count: int | None = None,
+    bot_name: str = "Froncy",
+) -> str:
+    """Message 2 of post-onboarding completion: active plan status and Pro alert summary."""
+    from utils.helpers import is_paid_plan
+
+    count_str = f"{tracked_count}" if tracked_count else "curated"
 
     if is_paid_plan(plan):
-        parts.append(
-            f"💎 *Pro Plan Active* — {escape_md(bot_name)} alerts you on Telegram as matching roles are detected\\."
+        return (
+            "💎 *Pro Plan Active*\n\n"
+            f"⚡ {escape_md(bot_name)} alerts you on Telegram as matching roles are detected\\."
         )
-    elif plan == "trial":
+
+    if plan == "trial":
         exp_str = "7 days"
         if trial_expires_at:
             try:
@@ -175,22 +187,21 @@ def onboarding_preview_message(
             except Exception:
                 pass
         if notify_instant_alerts:
-            parts.append(
-                f"🚀 *Pro Trial Active* \\(until {escape_md(exp_str)}\\) — automated alerts are enabled as matching roles are detected\\."
+            return (
+                f"🚀 *Pro Trial Active* \\(until {escape_md(exp_str)}\\)\n\n"
+                "⚡ Automated alerts are enabled as matching roles are detected\\."
             )
-        else:
-            parts.append(
-                f"🚀 *Pro Trial Active* \\(until {escape_md(exp_str)}\\) — automated alerts are paused in Notification Settings\\."
-            )
-    else:
-        price_val = (pricing or {}).get("current_price")
-        price_tag = f" \\({escape_md(f'₹{price_val}/mo')}\\)" if price_val else ""
-        parts.append(
-            "🆓 *Free Plan Active* \\(Daily Curated Feed\\)\n"
-            f"⚡ *Pro{price_tag}* monitors {escape_md(count_str)} career pages & sends alerts as matching roles are detected\\."
+        return (
+            f"🚀 *Pro Trial Active* \\(until {escape_md(exp_str)}\\)\n\n"
+            "⏸ Automated alerts are currently paused in Notification Settings\\."
         )
 
-    return "\n".join(parts)
+    price_val = (pricing or {}).get("current_price")
+    price_tag = f" \\({escape_md(f'₹{price_val}/mo')}\\)" if price_val else ""
+    return (
+        "🆓 *Free Plan Active* \\(Daily Curated Feed\\)\n\n"
+        f"⚡ *Pro{price_tag}* monitors {escape_md(count_str)} career pages & sends alerts as matching roles are detected\\."
+    )
 
 
 # ──────────────────────────────────────────────

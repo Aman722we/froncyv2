@@ -75,7 +75,8 @@ async def checkout_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             for row in (getattr(getattr(src_msg, "reply_markup", None), "inline_keyboard", None) or [])
             for btn in row
         )
-        if has_onb_btn or ("Profile setup complete" in (getattr(src_msg, "text", None) or "")):
+        msg_text = getattr(src_msg, "text", None) or ""
+        if has_onb_btn or ("Profile setup complete" in msg_text) or ("Free Plan Active" in msg_text):
             logger.info(f"[OnbPreviewClick] user={user_id} bot={bot_id} action=upgrade source=onb_preview")
     except Exception:
         pass

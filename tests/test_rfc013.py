@@ -22,8 +22,12 @@ import db.manual_jobs as manual_jobs_db
 from handlers.jobs import view_job_detail
 from handlers.start import _complete_onboarding
 from utils.helpers import is_paid_plan
-from utils.keyboards import job_detail_keyboard, onboarding_preview_keyboard
-from utils.messages import onboarding_preview_message
+from utils.keyboards import (
+    job_detail_keyboard,
+    onboarding_plan_actions_keyboard,
+    onboarding_preview_keyboard,
+)
+from utils.messages import onboarding_plan_status_message, onboarding_preview_message
 
 
 def _make_job(
@@ -150,55 +154,65 @@ class TestRFC013ScorerAndRules(unittest.TestCase):
         self.assertEqual(res3["jobs"], [])
 
     def test_plan_aware_copy_and_dynamic_pricing(self):
-        job = {**_make_job(31, now_utc=self.now), "_preview_score": 88}
+        job1 = {**_make_job(31, now_utc=self.now), "_preview_score": 88}
+        job2 = {**_make_job(32, title=" C++ / Backend (SDE-1) ", company=" Acme.ai! ", now_utc=self.now), "_preview_score": 82}
 
-        # Free plan uses dynamic pricing (199, NOT hardcoded 99)
-        free_msg = onboarding_preview_message(
-            [job], header_mode="live", plan="free", pricing={"current_price": 199}, tracked_count=534, now_utc=self.now
+        # Message 1: Preview + spacing + trimmed titles, NO plan clutter
+        preview_msg = onboarding_preview_message(
+            [job1, job2], header_mode="live", tracked_count=534, now_utc=self.now
         )
-        self.assertIn("Live Openings Matching Your Profile", free_msg)
-        self.assertIn("₹199/mo", free_msg)
-        self.assertNotIn("₹99/mo", free_msg)
-        self.assertIn("534", free_msg)
+        self.assertIn("Profile setup complete\\!*\n\n⚡ *Live Openings Matching Your Profile*\n\n1\\.", preview_msg)
+        self.assertIn("*C\\+\\+ / Backend \\(SDE\\-1\\)*", preview_msg)
+        self.assertIn("*Acme\\.ai\\!*", preview_msg)
+        self.assertIn("\n\n2\\.", preview_msg)
+        self.assertIn("Tap a job below for details \\& apply link", preview_msg)
+        self.assertNotIn("Free Plan Active", preview_msg)
 
-        # Escaping special MarkdownV2 characters and stripping leading/trailing whitespace in title/company
-        tricky_job = {
-            **_make_job(32, title=" C++ / Backend (SDE-1) ", company=" Acme.ai! ", now_utc=self.now),
-            "_preview_score": 82,
-        }
-        empty_msg = onboarding_preview_message([], header_mode="empty", plan="free", pricing={"current_price": 199}, tracked_count=534)
-        tricky_msg = onboarding_preview_message([tricky_job], header_mode="live", plan="free", pricing={"current_price": 199}, now_utc=self.now)
-        self.assertIn("*C\\+\\+ / Backend \\(SDE\\-1\\)*", tricky_msg)
-        self.assertIn("*Acme\\.ai\\!*", tricky_msg)
+        empty_msg = onboarding_preview_message([], header_mode="empty", tracked_count=534)
         self.assertIn("No recent high\\-fit matches", empty_msg)
+        self.assertIsNone(onboarding_preview_keyboard([]))
 
-        free_kb = onboarding_preview_keyboard([job], plan="free", upgrade_price=199, tracked_url="https://sheet", tracked_count=534)
+        preview_kb = onboarding_preview_keyboard([job1, job2])
+        preview_cbs = [btn.callback_data for row in preview_kb.inline_keyboard for btn in row]
+        preview_texts = [btn.text for row in preview_kb.inline_keyboard for btn in row]
+        self.assertEqual(preview_cbs, ["manual_view_31_onb", "manual_view_32_onb"])
+        self.assertEqual(preview_texts, ["View #1", "View #2"])
+
+        # Message 2: Free plan uses dynamic pricing (199, NOT hardcoded 99)
+        free_plan_msg = onboarding_plan_status_message(
+            plan="free", pricing={"current_price": 199}, tracked_count=534
+        )
+        self.assertIn("Free Plan Active", free_plan_msg)
+        self.assertIn("\n\n⚡ *Pro", free_plan_msg)
+        self.assertIn("₹199/mo", free_plan_msg)
+        self.assertNotIn("₹99/mo", free_plan_msg)
+        self.assertIn("534", free_plan_msg)
+
+        free_kb = onboarding_plan_actions_keyboard(plan="free", upgrade_price=199, tracked_url="https://sheet", tracked_count=534)
         flat_cbs = [btn.callback_data for row in free_kb.inline_keyboard for btn in row if btn.callback_data]
         flat_texts = [btn.text for row in free_kb.inline_keyboard for btn in row]
-        self.assertIn("manual_view_31_onb", flat_cbs)
         self.assertIn("upgrade_pro", flat_cbs)
         self.assertIn("menu_daily", flat_cbs)
         self.assertTrue(any("199/mo" in t for t in flat_texts))
 
         # Trial plan (alerts ON vs OFF) has no upgrade CTA
-        trial_on = onboarding_preview_message(
-            [job], header_mode="live", plan="trial", notify_instant_alerts=True, trial_expires_at=self.now + timedelta(days=7), now_utc=self.now
+        trial_on = onboarding_plan_status_message(
+            plan="trial", notify_instant_alerts=True, trial_expires_at=self.now + timedelta(days=7)
         )
-        trial_off = onboarding_preview_message(
-            [job], header_mode="live", plan="trial", notify_instant_alerts=False, trial_expires_at=self.now + timedelta(days=7), now_utc=self.now
+        trial_off = onboarding_plan_status_message(
+            plan="trial", notify_instant_alerts=False, trial_expires_at=self.now + timedelta(days=7)
         )
-        self.assertIn("automated alerts are enabled", trial_on)
+        self.assertIn("Automated alerts are enabled", trial_on)
         self.assertIn("paused in Notification Settings", trial_off)
-        trial_kb = onboarding_preview_keyboard([job], plan="trial", upgrade_price=199)
+        trial_kb = onboarding_plan_actions_keyboard(plan="trial", upgrade_price=199)
         self.assertNotIn("upgrade_pro", [b.callback_data for r in trial_kb.inline_keyboard for b in r if b.callback_data])
 
         # Paid plan has Pro active message and no upgrade CTA
         self.assertTrue(is_paid_plan("pro"))
         self.assertFalse(is_paid_plan("trial"))
-        paid_msg = onboarding_preview_message([job], header_mode="recent", plan="pro", now_utc=self.now)
-        self.assertIn("Recent Openings Matching Your Profile", paid_msg)
+        paid_msg = onboarding_plan_status_message(plan="pro")
         self.assertIn("Pro Plan Active", paid_msg)
-        paid_kb = onboarding_preview_keyboard([job], plan="pro", upgrade_price=199)
+        paid_kb = onboarding_plan_actions_keyboard(plan="pro", upgrade_price=199)
         self.assertNotIn("upgrade_pro", [b.callback_data for r in paid_kb.inline_keyboard for b in r if b.callback_data])
 
     def test_callback_pattern_and_detail_keyboard_onb_src(self):
@@ -309,12 +323,16 @@ class TestRFC013AsyncAndIntegration(unittest.IsolatedAsyncioTestCase):
             await _complete_onboarding(update, context, has_resume=False)
 
         mock_log_sent.assert_awaited_once_with(4242, [88], bot_id=2, source="onb_preview")
-        context.bot.send_message.assert_awaited_once()
-        kwargs = context.bot.send_message.call_args.kwargs
-        self.assertTrue(kwargs["disable_notification"])
-        self.assertEqual(kwargs["parse_mode"], "MarkdownV2")
-        self.assertIn("₹149/mo", kwargs["text"])
-        self.assertNotIn("₹99/mo", kwargs["text"])
+        self.assertEqual(context.bot.send_message.await_count, 2)
+        msg1_kwargs = context.bot.send_message.call_args_list[0].kwargs
+        msg2_kwargs = context.bot.send_message.call_args_list[1].kwargs
+        self.assertTrue(msg1_kwargs["disable_notification"])
+        self.assertTrue(msg2_kwargs["disable_notification"])
+        self.assertEqual(msg1_kwargs["parse_mode"], "MarkdownV2")
+        self.assertEqual(msg2_kwargs["parse_mode"], "MarkdownV2")
+        self.assertIn("Profile setup complete", msg1_kwargs["text"])
+        self.assertIn("₹149/mo", msg2_kwargs["text"])
+        self.assertNotIn("₹99/mo", msg2_kwargs["text"])
 
     async def test_experience_callback_fallback_with_empty_user_data(self):
         from handlers.start import experience_callback_handler
@@ -364,7 +382,7 @@ class TestRFC013AsyncAndIntegration(unittest.IsolatedAsyncioTestCase):
 
         query.answer.assert_awaited_once()
         mock_update_prof.assert_awaited_once_with(8619554269, bot_id=1, experience_level="0", location_pref="all")
-        context.bot.send_message.assert_awaited_once()
+        self.assertEqual(context.bot.send_message.await_count, 2)
 
 
 if __name__ == "__main__":

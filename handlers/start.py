@@ -921,9 +921,14 @@ async def _complete_onboarding(
         f"buckets={b1},{b3},{b7} header={header_mode} plan={effective_plan}"
     )
 
-    msg = messages.onboarding_preview_message(
+    preview_msg = messages.onboarding_preview_message(
         jobs=preview_jobs,
         header_mode=header_mode,
+        tracked_count=tracked_count,
+    )
+    preview_kb = keyboards.onboarding_preview_keyboard(jobs=preview_jobs)
+
+    plan_msg = messages.onboarding_plan_status_message(
         plan=effective_plan,
         pricing=pricing,
         trial_expires_at=trial_expires_at,
@@ -931,8 +936,7 @@ async def _complete_onboarding(
         tracked_count=tracked_count,
         bot_name=bot_name,
     )
-    kb = keyboards.onboarding_preview_keyboard(
-        jobs=preview_jobs,
+    plan_kb = keyboards.onboarding_plan_actions_keyboard(
         plan=effective_plan,
         upgrade_price=pricing.get("current_price"),
         tracked_url=tracked_url,
@@ -949,16 +953,31 @@ async def _complete_onboarding(
     if context and getattr(context, "bot", None):
         await context.bot.send_message(
             chat_id=user_id,
-            text=msg,
-            reply_markup=kb,
+            text=preview_msg,
+            reply_markup=preview_kb,
+            parse_mode="MarkdownV2",
+            disable_notification=True,
+            disable_web_page_preview=True,
+        )
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=plan_msg,
+            reply_markup=plan_kb,
             parse_mode="MarkdownV2",
             disable_notification=True,
             disable_web_page_preview=True,
         )
     elif update.message:
         await update.message.reply_text(
-            msg,
-            reply_markup=kb,
+            preview_msg,
+            reply_markup=preview_kb,
+            parse_mode="MarkdownV2",
+            disable_notification=True,
+            disable_web_page_preview=True,
+        )
+        await update.message.reply_text(
+            plan_msg,
+            reply_markup=plan_kb,
             parse_mode="MarkdownV2",
             disable_notification=True,
             disable_web_page_preview=True,
