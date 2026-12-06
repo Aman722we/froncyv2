@@ -144,6 +144,8 @@ def build_bot(token: str | None = None) -> Application:
     In multi-tenant mode, pass a specific token for each Guru bot.
     Defaults to the primary TELEGRAM_BOT_TOKEN from settings.
     """
+    from utils.constants import load_role_rules
+    load_role_rules()
     logger.info("Building Telegram bot application...")
     
     from telegram.request import HTTPXRequest

@@ -593,9 +593,10 @@ def compute_manual_job_match(user: dict, job: dict) -> dict:
         exp_note = f"🔴 Exp gap: needs {min_yoe}+ yrs, you have {u_exp_years}"
 
     # ── Role Alignment (20%) ──
-    from utils.constants import resolve_user_stream, compute_role_alignment
+    from utils.constants import resolve_user_stream, compute_role_alignment, get_missing_title_tech
     user_role_info = resolve_user_stream(user.get("role_pref") or "other", user_skills)
     role_pct = compute_role_alignment(user_role_info, job)
+    missing_title_tech = get_missing_title_tech(user_skills, job.get("title") or "")
 
     # ── Salary Quality ──
     salary = job.get("salary")
@@ -707,6 +708,7 @@ def compute_manual_job_match(user: dict, job: dict) -> dict:
         "batch_pct": batch_pct,
         "matched": matched_disp,
         "missing": missing_disp,
+        "missing_title_tech": missing_title_tech,
         "exp_note": exp_note,
         "batch_note": batch_note,
         "job_exp": min_yoe,

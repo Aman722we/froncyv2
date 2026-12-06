@@ -460,6 +460,11 @@ def should_suppress_push_alert(
             if _NON_CODING_CREATIVE_RE.search(title_raw):
                 return "non_coding_creative_title"
 
+    # 3. Primary title-tech lock (RFC-014): block if required title tech is missing, unless followed
+    missing_tech = match.get("missing_title_tech")
+    if missing_tech and not (job_cid and job_cid in follows):
+        return f"missing_title_tech({','.join(missing_tech[:3])})"
+
     return None
 
 
@@ -486,7 +491,12 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
     # 1. Fetch candidate jobs and eligible Pro users
     async with pool.acquire() as conn:
         job_rows = await conn.fetch(
-            "SELECT * FROM manual_jobs WHERE id = ANY($1::int[])",
+            """
+            SELECT m.*, COALESCE(c.is_aggregator, FALSE) AS is_aggregator
+            FROM manual_jobs m
+            LEFT JOIN companies c ON m.company_id = c.id
+            WHERE m.id = ANY($1::int[])
+            """,
             job_ids
         )
         user_rows = await conn.fetch(
@@ -822,6 +832,8 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                 best_effective_score = 0
                 for job in eligible_jobs:
                     if job.get("id") in recently_sent:
+                        continue
+                    if job.get("is_aggregator") is True and job.get("company_id") not in f_follows:
                         continue
                     if not is_job_visible_to_user(f_user, job, f_mutes, f_follows, context="sample", now_utc=now_utc):
                         continue
