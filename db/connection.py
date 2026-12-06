@@ -504,6 +504,14 @@ async def init_db() -> asyncpg.Pool:
                 CREATE INDEX IF NOT EXISTS idx_companies_active_name ON companies (is_active, name);
             """)
 
+            await conn.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS is_aggregator BOOLEAN DEFAULT FALSE;")
+            await conn.execute("""
+                UPDATE companies
+                SET is_aggregator = TRUE
+                WHERE is_aggregator IS NOT TRUE
+                  AND lower(name) IN ('jobgether', 'weekday', 'welo global', 'turing', 'turing ai core', 'mercor');
+            """)
+
             # 2. Add company_id foreign keys to career_sources and manual_jobs
             await conn.execute("ALTER TABLE career_sources ADD COLUMN IF NOT EXISTS company_id INT REFERENCES companies(id) ON DELETE SET NULL;")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_career_sources_company_id ON career_sources (company_id);")

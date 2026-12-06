@@ -420,11 +420,14 @@ async def _get_active_career_preview_pool(limit: int = 150) -> list[dict]:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT * FROM manual_jobs
-            WHERE is_active = TRUE
-              AND source_type = 'CAREER_PAGE'
-              AND posted_at >= NOW() - INTERVAL '7 days'
-            ORDER BY posted_at DESC
+            SELECT m.*, COALESCE(c.is_aggregator, FALSE) AS is_aggregator
+            FROM manual_jobs m
+            LEFT JOIN companies c ON m.company_id = c.id
+            WHERE m.is_active = TRUE
+              AND m.source_type = 'CAREER_PAGE'
+              AND m.posted_at >= NOW() - INTERVAL '7 days'
+              AND COALESCE(c.is_aggregator, FALSE) = FALSE
+            ORDER BY m.posted_at DESC
             LIMIT $1
             """,
             limit,
@@ -482,6 +485,8 @@ def _score_onboarding_preview_candidates(
             continue
         if job.get("is_active") is False:
             continue
+        if job.get("is_aggregator") is True:
+            continue
         if not is_job_visible_to_user(user, job, user_mutes, user_follows, context="browse", now_utc=now_utc):
             continue
 
@@ -501,6 +506,10 @@ def _score_onboarding_preview_candidates(
             bucket = 2
 
         match = compute_manual_job_match(user, job)
+        if match.get("missing_title_tech"):
+            continue
+        if int(match.get("role_pct", 0) or 0) < 70:
+            continue
         score = int(match.get("score", 0) or 0)
         if score < min_score:
             continue
