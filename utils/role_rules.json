@@ -132,6 +132,7 @@
     "sfcc": ["sfcc", "salesforce", "commerce cloud", "salesforce commerce cloud"],
     "sap": ["sap", "abap", "sap s/4hana", "sap bw/4hana", "sap hana"],
     "servicenow": ["servicenow"],
+    "freshservice": ["freshservice"],
     ".net": [".net", "asp.net", "c#"],
     "asp.net": ["asp.net", ".net", "c#"],
     "c#": ["c#", ".net", "asp.net"],

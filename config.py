@@ -42,6 +42,12 @@ class Settings(BaseSettings):
     WORKDAY_MAX_DETAILS_PER_RUN: int = 15  # Max detail GETs per Workday board per run (caps first-sync bursts)
     WORKDAY_PROXY_URL: str = ""            # Optional proxy URL for Workday requests only
 
+    # RFC-015 Release 1: Digest Quality Gates (default False for controlled rollout)
+    DIGEST_QUALITY_GATES: bool = False
+    DIGEST_MIN_ROLE_ALIGNMENT: int = 40    # Min compute_role_alignment score for Digest
+    DIGEST_MIN_SCORE: int = 45             # Min match score for Digest (admits Gate-3-capped +2 YOE stretch roles, blocks <45 noise)
+    DIGEST_MAX_JOB_SHARE: float = 0.40     # Max share of a batch's digests an unfollowed job may fill
+
     # Development Overrides
     DEV_TELEGRAM_BOT_TOKEN: str = ""
     DEV_DATABASE_URL: str = ""

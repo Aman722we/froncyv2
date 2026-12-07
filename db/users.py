@@ -589,3 +589,54 @@ async def get_raw_resume_bytes(telegram_id: int, bot_id: int = 1) -> tuple[bytes
         return row["raw_resume_bytes"], row["resume_filename"]
 
 
+async def record_digest_delivery_outcome(telegram_id: int, bot_id: int, delivered_count: int) -> None:
+    """Reset zero_digest_streak on delivery, or increment on an empty gated digest run."""
+    if not telegram_id:
+        return
+    pool = get_pool()
+    try:
+        async with pool.acquire() as conn:
+            if delivered_count > 0:
+                await conn.execute(
+                    "UPDATE users SET zero_digest_streak = 0, zero_digest_hint_shown = FALSE "
+                    "WHERE telegram_id = $1 AND bot_id = $2",
+                    telegram_id, bot_id,
+                )
+            else:
+                await conn.execute(
+                    "UPDATE users SET zero_digest_streak = COALESCE(zero_digest_streak, 0) + 1 "
+                    "WHERE telegram_id = $1 AND bot_id = $2",
+                    telegram_id, bot_id,
+                )
+    except Exception as e:
+        logger.debug(f"Could not update zero_digest_streak for user {telegram_id}: {e}")
+
+
+async def consume_zero_digest_hint(telegram_id: int, bot_id: int, min_days: int = 7) -> bool:
+    """
+    Atomically claim the one-time in-bot hint when a user has had >= min_days empty digests
+    and has not seen the hint yet. Returns True if caller should display the hint.
+    """
+    if not telegram_id:
+        return False
+    pool = get_pool()
+    try:
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE users
+                SET zero_digest_hint_shown = TRUE
+                WHERE telegram_id = $1
+                  AND bot_id = $2
+                  AND COALESCE(zero_digest_streak, 0) >= $3
+                  AND COALESCE(zero_digest_hint_shown, FALSE) = FALSE
+                RETURNING telegram_id
+                """,
+                telegram_id, bot_id, min_days,
+            )
+            return row is not None
+    except Exception as e:
+        logger.debug(f"Could not check zero_digest_hint for user {telegram_id}: {e}")
+        return False
+
+

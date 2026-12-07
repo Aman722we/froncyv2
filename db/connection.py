@@ -692,6 +692,15 @@ async def init_db() -> asyncpg.Pool:
         except Exception as e:
             logger.warning(f"Failed to apply RFC-009 resume purge: {e}")
 
+        # ── RFC-015 Release 1: Zero-digest tracking for 7-day in-bot hint ──
+        try:
+            await conn.execute("""
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS zero_digest_streak INT NOT NULL DEFAULT 0;
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS zero_digest_hint_shown BOOLEAN NOT NULL DEFAULT FALSE;
+            """)
+        except Exception as e:
+            logger.warning(f"Failed to apply RFC-015 zero_digest migrations: {e}")
+
     logger.info("Database initialized successfully.")
     return _pool
 
