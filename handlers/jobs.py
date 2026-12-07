@@ -20,7 +20,15 @@ async def daily_feed_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     """Handle /daily_feed command or 'menu_daily' callback."""
     user_id = update.effective_user.id
     
-    from db.manual_jobs import get_personalized_manual_jobs, get_seen_jobs, count_manual_jobs, log_jobs_sent, count_new_jobs_since
+    from db.manual_jobs import (
+        get_personalized_manual_jobs,
+        get_seen_jobs,
+        count_manual_jobs,
+        log_jobs_sent,
+        count_new_jobs_since,
+        get_daily_feed_snapshot,
+        save_daily_feed_snapshot,
+    )
     
     # Fire all independent queries in parallel
     bot_id = context.bot_data.get('bot_id', 1)
@@ -62,36 +70,70 @@ async def daily_feed_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     from db.company_prefs import get_user_company_prefs
     from utils.visibility import is_job_visible_to_user
 
-    use_gates = getattr(settings, "DIGEST_QUALITY_GATES", False)
-    u_mutes, u_follows = await get_user_company_prefs(user_id, is_pro=(plan in ("pro", "trial", "proplus", "premium")))
+    async def _fetch_applied_ids() -> set[int]:
+        try:
+            pool = get_pool()
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT job_id FROM applications WHERE telegram_id = $1 AND is_manual = TRUE",
+                    user_id,
+                )
+                return {r["job_id"] for r in rows}
+        except Exception as e:
+            logger.warning(f"Could not fetch applied jobs for daily feed badge: {e}")
+            return set()
 
-    if use_gates:
-        from db.manual_jobs import get_digest_candidates
-        from services.scheduler import _compute_matched_new_24h
-        res = await get_digest_candidates(
-            user_dict,
-            seen_job_ids=seen_jobs,
-            exclude_sent_within_days=3,
-            user_follows=u_follows,
-            bot_id=bot_id,
-        )
-        jobs = [j for j in res["jobs"] if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="digest")][:feed_limit]
-        new_jobs = _compute_matched_new_24h(jobs, datetime.now(timezone.utc))
-    else:
-        # Fetch jobs + freshness count in parallel (legacy)
-        jobs, new_jobs = await asyncio.gather(
-            get_personalized_manual_jobs(
+    use_gates = getattr(settings, "DIGEST_QUALITY_GATES", False)
+    (u_mutes, u_follows), snapshot_jobs, applied_job_ids = await asyncio.gather(
+        get_user_company_prefs(user_id, is_pro=(plan in ("pro", "trial", "proplus", "premium"))),
+        get_daily_feed_snapshot(user_id, bot_id=bot_id),
+        _fetch_applied_ids(),
+    )
+
+    replayed_from_snapshot = False
+    jobs: list[dict] = []
+    if snapshot_jobs:
+        vis_ctx = "digest" if use_gates else "browse"
+        jobs = [
+            j for j in snapshot_jobs
+            if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context=vis_ctx)
+        ][:feed_limit]
+        if jobs:
+            replayed_from_snapshot = True
+            if use_gates:
+                from services.scheduler import _compute_matched_new_24h
+                new_jobs = _compute_matched_new_24h(jobs, datetime.now(timezone.utc))
+            else:
+                new_jobs = await count_new_jobs_since(datetime.now(timezone.utc) - timedelta(hours=24))
+
+    if not replayed_from_snapshot:
+        if use_gates:
+            from db.manual_jobs import get_digest_candidates
+            from services.scheduler import _compute_matched_new_24h
+            res = await get_digest_candidates(
                 user_dict,
                 seen_job_ids=seen_jobs,
-                limit=feed_limit,
                 exclude_sent_within_days=3,
-                max_age_days=10,
+                user_follows=u_follows,
                 bot_id=bot_id,
-            ),
-            count_new_jobs_since(datetime.now(timezone.utc) - timedelta(hours=24)),
-        )
-        if jobs:
-            jobs = [j for j in jobs if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="browse")]
+            )
+            jobs = [j for j in res["jobs"] if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="digest")][:feed_limit]
+            new_jobs = _compute_matched_new_24h(jobs, datetime.now(timezone.utc))
+        else:
+            # Fetch jobs + freshness count in parallel (legacy)
+            jobs, new_jobs = await asyncio.gather(
+                get_personalized_manual_jobs(
+                    user_dict,
+                    seen_job_ids=seen_jobs,
+                    limit=feed_limit,
+                    exclude_sent_within_days=3,
+                    max_age_days=10,
+                    bot_id=bot_id,
+                ),
+                count_new_jobs_since(datetime.now(timezone.utc) - timedelta(hours=24)),
+            )
+            if jobs:
+                jobs = [j for j in jobs if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="browse")]
 
     # Build optional skill tip (Phase 4) — compute from last 20 matched jobs
     skill_tip = None
@@ -132,7 +174,17 @@ async def daily_feed_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if plan == "free":
             from db.tracker import count_pro_delivered_jobs
             pro_delivered = await count_pro_delivered_jobs([j["id"] for j in jobs])
-        msg = messages.format_daily_feed_message(jobs, plan, total_active_jobs, user=user_dict, new_jobs=new_jobs, skill_tip=skill_tip, pro_delivered_count=pro_delivered)
+        msg = messages.format_daily_feed_message(
+            jobs,
+            plan,
+            total_active_jobs,
+            user=user_dict,
+            new_jobs=new_jobs,
+            skill_tip=skill_tip,
+            pro_delivered_count=pro_delivered,
+            applied_job_ids=applied_job_ids,
+            viewed_job_ids=set(seen_jobs or []),
+        )
         kb = keyboards.daily_feed_keyboard(jobs, plan)
 
     if update.callback_query:
@@ -140,8 +192,10 @@ async def daily_feed_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     else:
         await update.message.reply_text(msg, reply_markup=kb, parse_mode="MarkdownV2", disable_web_page_preview=True)
 
-    if jobs:
-        await log_jobs_sent(user_id, [j["id"] for j in jobs], bot_id=bot_id, source="feed")
+    if jobs and not replayed_from_snapshot:
+        job_ids = [j["id"] for j in jobs]
+        await save_daily_feed_snapshot(user_id, job_ids, bot_id=bot_id, overwrite=True)
+        await log_jobs_sent(user_id, job_ids, bot_id=bot_id, source="feed")
 
 
 async def view_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

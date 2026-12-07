@@ -770,7 +770,7 @@ def format_job_list_message(
     return header + "".join(lines) + footer
 
 
-def _render_job_line(i: int, job: dict, user: dict, plan: str, applied: bool = False) -> str:
+def _render_job_line(i: int, job: dict, user: dict, plan: str, applied: bool = False, viewed: bool = False) -> str:
     """Helper to render a single job for list/feed views."""
     nums = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
     if i <= len(nums):
@@ -803,6 +803,8 @@ def _render_job_line(i: int, job: dict, user: dict, plan: str, applied: bool = F
     line = f"{num}  *{title}* \\- {company}\n"
     if applied:
         line += "     ✅ *Applied*\n"
+    elif viewed:
+        line += "     👀 *Viewed*\n"
         
     job_type = job.get("job_type", "full-time") or "full-time"
     duration = job.get("duration")
@@ -895,6 +897,8 @@ def format_daily_feed_message(
     new_jobs: dict | None = None,
     skill_tip: str | None = None,
     pro_delivered_count: int = 0,
+    applied_job_ids: set[int] | None = None,
+    viewed_job_ids: set[int] | None = None,
 ) -> str:
     """Format the 12-job curated daily alert feed.
 
@@ -908,7 +912,11 @@ def format_daily_feed_message(
                   is injected at the top.
         skill_tip: optional skill gap tip string to inject at the footer
                    (e.g. "70% of your matched jobs require TypeScript").
+        applied_job_ids: optional set of job IDs user already applied to.
+        viewed_job_ids: optional set of job IDs user already clicked/viewed.
     """
+    applied_set = applied_job_ids or set()
+    viewed_set = viewed_job_ids or set()
     # ── Freshness header (Phase 1) ──────────────────────────────────────
     from config import settings
     use_gates = getattr(settings, "DIGEST_QUALITY_GATES", False)
@@ -944,12 +952,14 @@ def format_daily_feed_message(
     if top_picks:
         lines.append("🎯 *Top Picks*\n\n")
         for i, job in enumerate(top_picks, 1):
-            lines.append(_render_job_line(i, job, user, plan))
+            jid = job.get("id")
+            lines.append(_render_job_line(i, job, user, plan, applied=(jid in applied_set), viewed=(jid in viewed_set)))
 
     if good_matches:
         lines.append("⚡ *Good Matches*\n\n")
         for i, job in enumerate(good_matches, len(top_picks) + 1):
-            lines.append(_render_job_line(i, job, user, plan))
+            jid = job.get("id")
+            lines.append(_render_job_line(i, job, user, plan, applied=(jid in applied_set), viewed=(jid in viewed_set)))
 
     footer = "━━━━━━━━━━━━━━━━━━\n"
 
@@ -964,6 +974,9 @@ def format_daily_feed_message(
         footer += f"✅ Showing top {shown_count} matches\n"
         if remaining > 0:
             footer += f"\\+{remaining} more available \\(use /jobs command with filters to explore\\)\n"
+
+    fixed_note = escape_md("Today's edition stays fixed until 9:00 AM IST (use /jobs for live jobs)")
+    footer += f"🕘 _{fixed_note}_\n"
 
     # ── Skill gap Pro Tip (Phase 4) ─────────────────────────────────────
     if skill_tip:

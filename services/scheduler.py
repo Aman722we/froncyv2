@@ -186,6 +186,7 @@ async def _send_daily_alerts():
             get_digest_candidates,
             get_seen_jobs,
             log_jobs_sent,
+            save_daily_feed_snapshot,
             count_manual_jobs,
             count_new_jobs_since,
         )
@@ -259,6 +260,7 @@ async def _send_daily_alerts():
                     )
                     if sent_msg:
                         sent_count += 1
+                        await save_daily_feed_snapshot(user["telegram_id"], [j["id"] for j in jobs], bot_id=bot_id, now_utc=now_utc)
                 except Exception as e:
                     logger.error(f"Failed to send alert to {user['telegram_id']}: {e}")
 
@@ -365,7 +367,9 @@ async def _send_daily_alerts():
                 )
                 if sent_msg:
                     sent_count += 1
-                    await log_jobs_sent(uid, [j["id"] for j in jobs], bot_id=bot_id, source="feed")
+                    job_ids_sent = [j["id"] for j in jobs]
+                    await log_jobs_sent(uid, job_ids_sent, bot_id=bot_id, source="feed")
+                    await save_daily_feed_snapshot(uid, job_ids_sent, bot_id=bot_id, now_utc=now_utc)
                     await record_digest_delivery_outcome(uid, bot_id, len(jobs))
                     scores = [j.get("_match_score") for j in jobs]
                     logger.info(f"[DigestDelivered] user={uid} count={len(jobs)} scores={scores}")

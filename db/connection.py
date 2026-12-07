@@ -701,6 +701,21 @@ async def init_db() -> asyncpg.Pool:
         except Exception as e:
             logger.warning(f"Failed to apply RFC-015 zero_digest migrations: {e}")
 
+        # ── Fixed 24h Daily Feed Edition Snapshots (9:00 AM -> 9:00 AM IST) ──
+        try:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS daily_feed_snapshots (
+                    telegram_id  BIGINT NOT NULL,
+                    bot_id       INT NOT NULL DEFAULT 1,
+                    edition_date DATE NOT NULL,
+                    job_ids      INT[] NOT NULL,
+                    created_at   TIMESTAMPTZ DEFAULT NOW(),
+                    PRIMARY KEY (telegram_id, bot_id, edition_date)
+                );
+            """)
+        except Exception as e:
+            logger.warning(f"Failed to apply daily_feed_snapshots migration: {e}")
+
     logger.info("Database initialized successfully.")
     return _pool
 
