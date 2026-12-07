@@ -6,9 +6,12 @@ Future: Lever, Ashby.
 All fetchers are pure HTTP — no browser automation, no authentication.
 All public endpoints only.
 """
+import asyncio
 import html
+import random
 import re
 import json
+import socket
 import urllib.parse
 import httpx
 from datetime import datetime, timezone, timedelta
@@ -318,70 +321,162 @@ def _parse_workday_posted_on(posted_on_str: str) -> datetime | None:
     return None
 
 
+async def _make_workday_session(host: str):
+    """Create a curl_cffi Chrome-impersonated AsyncSession with safe IPv4 DNS resolution and optional proxy."""
+    from curl_cffi import CurlOpt
+    from curl_cffi.requests import AsyncSession
+    from config import settings
+
+    proxy = (settings.WORKDAY_PROXY_URL or "").strip() or None
+    curl_opts = {CurlOpt.IPRESOLVE: 1}  # Force IPv4 to avoid Windows/cloud libcurl c-ares IPv6 DNS timeouts
+    if not proxy:
+        try:
+            ip = await asyncio.to_thread(socket.gethostbyname, host)
+            if ip:
+                curl_opts[CurlOpt.RESOLVE] = [f"{host}:443:{ip}"]
+        except Exception:
+            pass
+    return AsyncSession(impersonate="chrome", timeout=20, proxy=proxy, curl_options=curl_opts)
+
+
+async def _workday_request_with_retry(session, method: str, url: str, max_retries: int = 3, **kwargs):
+    """Execute a Workday request handling HTTP 429 with Retry-After / exponential backoff + jitter."""
+    for attempt in range(max_retries):
+        if method == "GET":
+            resp = await session.get(url, **kwargs)
+        else:
+            resp = await session.post(url, **kwargs)
+
+        if resp.status_code != 429 or attempt == max_retries - 1:
+            return resp
+
+        retry_after = resp.headers.get("Retry-After") if getattr(resp, "headers", None) else None
+        if retry_after and str(retry_after).strip().isdigit():
+            sleep_s = min(30.0, float(int(str(retry_after).strip())))
+        else:
+            sleep_s = (2 ** attempt) + random.uniform(1.0, 2.5)
+        logger.warning(f"Workday 429 on {url} (attempt {attempt + 1}/{max_retries}); backing off {sleep_s:.1f}s")
+        await asyncio.sleep(sleep_s)
+    return resp
+
+
 async def fetch_workday_jobs(board_token: str) -> tuple[list[dict], list[dict], bool]:
     """
-    Fetch published jobs from a Workday career portal.
-    Uses Workday's public CXS JSON API.
-    Paginates up to 100 jobs (5 pages) or until encountering stale postings.
-    Returns (normalized_jobs, raw_jobs, is_truncated).
+    Fetch published jobs from a Workday career portal using Chrome TLS impersonation (curl_cffi),
+    session cookie warmup, auto 'India' searchText on large global boards, 429 backoff, and
+    pre-detail filtering so detail GETs only fire for new, fresh, relevant India tech postings.
     """
-    host, tenant, site = _parse_workday_token(board_token)
+    raw_tok = board_token.strip()
+    force_all = False
+    if raw_tok.endswith("|all"):
+        force_all = True
+        raw_tok = raw_tok[:-4].strip()
+
+    host, tenant, site = _parse_workday_token(raw_tok)
     if not host or not site:
         logger.warning(f"Workday: Invalid token '{board_token}'. Expected 'host/site_id'.")
         return [], [], False
 
-    url = f"https://{host}/wday/cxs/{tenant}/{site}/jobs"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    base_portal = f"https://{host}/en-US/{site}"
+    api_url = f"https://{host}/wday/cxs/{tenant}/{site}/jobs"
+    nav_headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    api_headers = {
+        "Accept": "application/json, text/plain, */*",
         "Content-Type": "application/json",
-        "Accept": "application/json"
+        "Accept-Language": "en-US,en;q=0.9",
+        "Origin": f"https://{host}",
+        "Referer": base_portal,
     }
 
-    raw_jobs = []
+    from config import settings
+    from db.career_sources import job_already_exists
+    from services.career_sync import is_relevant_tech_job, normalize_job_datetime
+
+    raw_jobs: list[dict] = []
     is_truncated = False
     page_size = 20
     max_pages = 5
+    used_india_search = False
 
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-        for page in range(max_pages):
+    async with await _make_workday_session(host) as session:
+        # 1. Warm up session cookies (wd-browser-id, CALYPSO_*, __cf_bm)
+        warm_resp = await _workday_request_with_retry(session, "GET", base_portal, headers=nav_headers)
+        if warm_resp.status_code == 429:
+            raise RuntimeError(f"Workday HTTP 429 on portal warmup {base_portal}")
+
+        # 2. Fetch page 0 (global) to see board scale; if > 100 global jobs, switch to searchText='India'
+        r0 = await _workday_request_with_retry(
+            session,
+            "POST",
+            api_url,
+            json={"appliedFacets": {}, "limit": page_size, "offset": 0, "searchText": ""},
+            headers=api_headers,
+        )
+        if r0.status_code >= 400:
+            raise RuntimeError(f"Workday HTTP {r0.status_code} on {api_url}")
+
+        d0 = r0.json()
+        global_total = int(d0.get("total") or 0)
+        p0_postings = d0.get("jobPostings", []) or []
+
+        active_search_text = ""
+        if global_total > 100 and not force_all:
+            r_ind = await _workday_request_with_retry(
+                session,
+                "POST",
+                api_url,
+                json={"appliedFacets": {}, "limit": page_size, "offset": 0, "searchText": "India"},
+                headers=api_headers,
+            )
+            if r_ind.status_code == 200:
+                d_ind = r_ind.json()
+                ind_postings = d_ind.get("jobPostings", []) or []
+                if ind_postings:
+                    active_search_text = "India"
+                    used_india_search = True
+                    d0 = d_ind
+                    p0_postings = ind_postings
+
+        total = int(d0.get("total") or len(p0_postings))
+        raw_jobs.extend(p0_postings)
+        if len(raw_jobs) >= total or len(p0_postings) < page_size:
+            max_pages = 1
+
+        for page in range(1, max_pages):
+            await asyncio.sleep(0.4)
             offset = page * page_size
-            payload = {
-                "appliedFacets": {},
-                "limit": page_size,
-                "offset": offset,
-                "searchText": ""
-            }
-
-            try:
-                resp = await client.post(url, json=payload, headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
-            except httpx.HTTPStatusError as e:
-                logger.warning(f"Workday HTTP error for {board_token} (page {page}): {e.response.status_code}")
-                if page == 0:
-                    raise
+            rp = await _workday_request_with_retry(
+                session,
+                "POST",
+                api_url,
+                json={"appliedFacets": {}, "limit": page_size, "offset": offset, "searchText": active_search_text},
+                headers=api_headers,
+            )
+            if rp.status_code == 429:
+                raise RuntimeError(f"Workday HTTP 429 on {api_url} (page {page})")
+            if rp.status_code >= 400:
+                logger.warning(f"Workday HTTP error for {board_token} (page {page}): {rp.status_code}")
                 break
-            except Exception as e:
-                logger.warning(f"Workday fetch failed for {board_token} (page {page}): {e}")
-                if page == 0:
-                    raise
-                break
-
-            postings = data.get("jobPostings", [])
-            total = data.get("total", 0)
+            dp = rp.json()
+            postings = dp.get("jobPostings", []) or []
             if not postings:
                 break
-
             raw_jobs.extend(postings)
-
             if len(raw_jobs) >= total or len(postings) < page_size:
                 break
-
             if page == max_pages - 1 and len(raw_jobs) < total:
                 is_truncated = True
 
-    normalized = []
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        # 3. Pre-detail gating: fetch job detail ONLY for new, fresh, relevant India tech jobs
+        now_utc = datetime.now(timezone.utc)
+        normalized = []
+        detail_fetched = 0
+        deferred_details = 0
+        max_details = max(1, int(getattr(settings, "WORKDAY_MAX_DETAILS_PER_RUN", 15)))
+
         for job in raw_jobs:
             try:
                 title = job.get("title", "Untitled")
@@ -404,23 +499,60 @@ async def fetch_workday_jobs(board_token: str) -> tuple[list[dict], list[dict], 
                 if clean_url.endswith("/apply") or clean_url.endswith("/applyManually"):
                     clean_url = re.sub(r'/apply(/applyManually)?$', '', clean_url)
 
-                detail_url = f"https://{host}/wday/cxs/{tenant}/{site}{ext_path}"
+                # If Workday says "2 Locations" under India search, don't reject before detail check
+                loc_for_gate = location or ""
+                if used_india_search and "location" in loc_for_gate.lower() and not any(
+                    c in loc_for_gate.lower() for c in ("india", "bengaluru", "bangalore", "hyderabad", "pune", "mumbai", "noida", "gurugram")
+                ):
+                    loc_for_gate = ""
+
+                is_tech = is_relevant_tech_job(title, "", loc_for_gate)
+                is_fresh = (published_at is None) or (
+                    ((now_utc - published_at).total_seconds() / 86400.0) <= settings.JOB_INGEST_MAX_AGE_DAYS
+                )
+
+                already_saved = False
+                if is_tech and is_fresh:
+                    try:
+                        already_saved = await job_already_exists("WORKDAY", external_id)
+                    except Exception:
+                        already_saved = False
+
                 description = ""
-                try:
-                    d_resp = await client.get(detail_url, headers=headers)
-                    if d_resp.status_code == 200:
-                        d_data = d_resp.json()
-                        info = d_data.get("jobPostingInfo", {})
-                        raw_desc = info.get("jobDescription") or ""
-                        description = _strip_html(raw_desc)
-                        start_date = info.get("startDate")
-                        if start_date:
-                            try:
-                                published_at = datetime.fromisoformat(start_date).replace(tzinfo=timezone.utc)
-                            except Exception:
-                                pass
-                except Exception as e:
-                    logger.debug(f"Workday detail fetch skipped for {ext_path}: {e}")
+                if is_tech and is_fresh and not already_saved:
+                    # Cap per-run detail GETs; defer excess unsaved jobs to next cycle with full descriptions
+                    if detail_fetched >= max_details:
+                        deferred_details += 1
+                        continue
+
+                    detail_url = f"https://{host}/wday/cxs/{tenant}/{site}{ext_path}"
+                    if detail_fetched > 0:
+                        await asyncio.sleep(0.3)
+                    d_resp = await _workday_request_with_retry(session, "GET", detail_url, headers=api_headers)
+                    detail_fetched += 1
+                    if d_resp.status_code == 429:
+                        raise RuntimeError(f"Workday HTTP 429 on detail {detail_url}")
+                    try:
+                        if d_resp.status_code == 200:
+                            d_data = d_resp.json()
+                            info = d_data.get("jobPostingInfo", {})
+                            raw_desc = info.get("jobDescription") or ""
+                            description = _strip_html(raw_desc)
+                            # Enrich location if list only showed "2 Locations"
+                            det_loc = info.get("location") or ""
+                            add_locs = info.get("additionalLocations") or []
+                            if det_loc or add_locs:
+                                all_loc_str = ", ".join([x for x in [det_loc] + list(add_locs) if x])
+                                if all_loc_str:
+                                    location = all_loc_str
+                            start_date = info.get("startDate")
+                            if start_date:
+                                try:
+                                    published_at = datetime.fromisoformat(start_date).replace(tzinfo=timezone.utc)
+                                except Exception:
+                                    pass
+                    except Exception as e:
+                        logger.debug(f"Workday detail parse skipped for {ext_path}: {e}")
 
                 normalized.append({
                     "external_id": str(external_id),
@@ -434,11 +566,152 @@ async def fetch_workday_jobs(board_token: str) -> tuple[list[dict], list[dict], 
                     "source_provider": "WORKDAY",
                     "posted_at_precision": "date",
                 })
+            except RuntimeError:
+                raise
             except Exception as e:
                 logger.warning(f"Error normalizing Workday job {job.get('externalPath')}: {e}")
                 continue
 
-    logger.info(f"Workday [{board_token}]: fetched {len(normalized)} jobs (raw={len(raw_jobs)}, truncated={is_truncated})")
+    logger.info(
+        f"Workday [{board_token}]: fetched {len(normalized)} jobs "
+        f"(raw={len(raw_jobs)}, details={detail_fetched}, deferred={deferred_details}, "
+        f"india_search={used_india_search}, truncated={is_truncated})"
+    )
+    return normalized, raw_jobs, is_truncated
+
+
+async def fetch_smartrecruiters_jobs(board_token: str) -> tuple[list[dict], list[dict], bool]:
+    """
+    Fetch published jobs from SmartRecruiters public Posting API.
+    Defaults to country=in unless token ends with '/all'.
+    Only fetches job detail descriptions for fresh, relevant tech jobs to stay fast.
+    """
+    raw_tok = board_token.strip().strip("/")
+    use_country_filter = True
+    if raw_tok.lower().endswith("/all"):
+        company_id = raw_tok[:-4].strip("/")
+        use_country_filter = False
+    else:
+        company_id = raw_tok.split("/")[0]
+
+    if not company_id:
+        return [], [], False
+
+    base_url = f"https://api.smartrecruiters.com/v1/companies/{company_id}/postings"
+    headers = {"User-Agent": "FroncyBot/2.0 (job-aggregator)"}
+    raw_jobs: list[dict] = []
+    page_size = 100
+    max_pages = 10
+    is_truncated = False
+
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        for page in range(max_pages):
+            params = {"limit": page_size, "offset": page * page_size}
+            if use_country_filter:
+                params["country"] = "in"
+            try:
+                resp = await client.get(base_url, params=params, headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+            except httpx.HTTPStatusError as e:
+                logger.warning(f"SmartRecruiters HTTP error for {company_id} (page {page}): {e.response.status_code}")
+                if page == 0:
+                    raise
+                break
+            except Exception as e:
+                logger.warning(f"SmartRecruiters fetch failed for {company_id} (page {page}): {e}")
+                if page == 0:
+                    raise
+                break
+
+            content = data.get("content") or []
+            total_found = int(data.get("totalFound") or len(content))
+            if not content:
+                break
+            raw_jobs.extend(content)
+            if len(raw_jobs) >= total_found or len(content) < page_size:
+                break
+            if page == max_pages - 1 and len(raw_jobs) < total_found:
+                is_truncated = True
+
+        # Only pull detail payloads (descriptions + canonical postingUrl) for fresh relevant tech jobs
+        from config import settings
+        from services.career_sync import is_relevant_tech_job, normalize_job_datetime
+
+        now_utc = datetime.now(timezone.utc)
+        sem = asyncio.Semaphore(5)
+
+        async def _fetch_detail(jid: str) -> dict | None:
+            async with sem:
+                try:
+                    dr = await client.get(f"{base_url}/{jid}", headers=headers)
+                    if dr.status_code == 200:
+                        return dr.json()
+                except Exception as exc:
+                    logger.debug(f"SmartRecruiters detail skipped for {company_id}/{jid}: {exc}")
+                return None
+
+        detail_targets: dict[str, asyncio.Task] = {}
+        preliminary = []
+        for job in raw_jobs:
+            try:
+                jid = str(job["id"])
+                title = job.get("name") or job.get("title") or "Untitled"
+                loc_obj = job.get("location") or {}
+                location = loc_obj.get("fullLocation") or ", ".join(
+                    p for p in (loc_obj.get("city"), loc_obj.get("region"), loc_obj.get("country")) if p
+                )
+                dept = (
+                    ((job.get("department") or {}).get("label"))
+                    or ((job.get("function") or {}).get("label"))
+                    or ""
+                )
+                rel_raw = job.get("releasedDate")
+                pub_at = normalize_job_datetime(rel_raw)
+                ident = ((job.get("company") or {}).get("identifier")) or company_id
+
+                is_fresh = (pub_at is None) or (((now_utc - pub_at).total_seconds() / 86400.0) <= settings.JOB_INGEST_MAX_AGE_DAYS)
+                if is_fresh and is_relevant_tech_job(title, dept, location):
+                    detail_targets[jid] = asyncio.create_task(_fetch_detail(jid))
+
+                preliminary.append((jid, title, location, dept, pub_at, ident))
+            except Exception as e:
+                logger.warning(f"Error parsing SmartRecruiters job {job.get('id')}: {e}")
+
+        details_map: dict[str, dict | None] = {}
+        if detail_targets:
+            fetched_details = await asyncio.gather(*detail_targets.values())
+            details_map = dict(zip(detail_targets.keys(), fetched_details))
+
+    normalized: list[dict] = []
+    for jid, title, location, dept, pub_at, ident in preliminary:
+        detail = details_map.get(jid)
+        job_url = f"https://jobs.smartrecruiters.com/{ident}/{jid}"
+        description = ""
+        if isinstance(detail, dict):
+            job_url = detail.get("postingUrl") or detail.get("applyUrl") or job_url
+            sections = ((detail.get("jobAd") or {}).get("sections") or {})
+            desc_parts = []
+            for sec_key in ("jobDescription", "qualifications", "additionalInformation"):
+                sec_text = (sections.get(sec_key) or {}).get("text") or ""
+                if sec_text:
+                    desc_parts.append(_strip_html(sec_text))
+            description = "\n\n".join(p for p in desc_parts if p)
+
+        normalized.append({
+            "external_id": jid,
+            "title": title,
+            "location": location,
+            "department": dept,
+            "description": description,
+            "published_at": pub_at,
+            "job_url": job_url,
+            "apply_url": job_url,
+            "source_provider": "SMARTRECRUITERS",
+            "posted_at_precision": "datetime",
+        })
+
+    logger.info(f"SmartRecruiters [{company_id}]: fetched {len(normalized)} jobs (raw={len(raw_jobs)}, details={len(details_map)}, truncated={is_truncated})")
     return normalized, raw_jobs, is_truncated
 
 
@@ -926,6 +1199,8 @@ async def fetch_jobs_for_source(source: dict) -> tuple[list[dict], list[dict], b
         return await fetch_ashby_jobs(token)
     elif provider == "WORKDAY":
         return await fetch_workday_jobs(token)
+    elif provider == "SMARTRECRUITERS":
+        return await fetch_smartrecruiters_jobs(token)
     elif provider == "AMAZON":
         return await fetch_amazon_jobs(token)
     elif provider == "APPLE":
@@ -993,20 +1268,37 @@ async def verify_board_token(provider: str, token: str) -> bool:
         except Exception:
             return False
     elif provider == "WORKDAY":
-        host, tenant, site = _parse_workday_token(token)
+        raw_tok = token[:-4].strip() if token.strip().endswith("|all") else token.strip()
+        host, tenant, site = _parse_workday_token(raw_tok)
         if not host or not site:
             return False
         wday_url = f"https://{host}/wday/cxs/{tenant}/{site}/jobs"
-        wday_headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Content-Type": "application/json"
-        }
         try:
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-                resp = await client.post(wday_url, json={"appliedFacets": {}, "limit": 1, "offset": 0, "searchText": ""}, headers=wday_headers)
+            async with await _make_workday_session(host) as session:
+                await _workday_request_with_retry(
+                    session, "GET", f"https://{host}/en-US/{site}",
+                    headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+                )
+                resp = await _workday_request_with_retry(
+                    session,
+                    "POST",
+                    wday_url,
+                    json={"appliedFacets": {}, "limit": 1, "offset": 0, "searchText": ""},
+                    headers={
+                        "Accept": "application/json, text/plain, */*",
+                        "Content-Type": "application/json",
+                        "Origin": f"https://{host}",
+                        "Referer": f"https://{host}/en-US/{site}",
+                    },
+                )
                 return resp.status_code == 200
         except Exception:
             return False
+    elif provider == "SMARTRECRUITERS":
+        cid = token.strip().strip("/").split("/")[0]
+        if not cid:
+            return False
+        url = f"https://api.smartrecruiters.com/v1/companies/{cid}/postings?limit=1"
     else:
         return False
         

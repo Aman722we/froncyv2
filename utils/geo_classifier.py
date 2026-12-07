@@ -238,6 +238,22 @@ def extract_locations_from_raw_job(raw_job: dict, provider: str) -> list[str]:
                 elif isinstance(sl, str) and sl:
                     locations.append(sl)
 
+    elif provider == "SMARTRECRUITERS":
+        loc = raw_job.get("location")
+        if isinstance(loc, dict):
+            fl = loc.get("fullLocation")
+            if fl:
+                locations.append(fl)
+            else:
+                parts = [p for p in (loc.get("city"), loc.get("region"), loc.get("country")) if p]
+                if parts:
+                    locations.append(", ".join(parts))
+
+    elif provider == "WORKDAY":
+        loc_txt = raw_job.get("locationsText")
+        if loc_txt:
+            locations.append(loc_txt)
+
     return locations
 
 
@@ -257,7 +273,7 @@ def tally_raw_jobs(jobs: list[dict], provider: str) -> dict:
     }
 
     for job in jobs:
-        title = job.get("title") or job.get("text") or "Untitled"
+        title = job.get("title") or job.get("text") or job.get("name") or "Untitled"
         dept = ""
         if provider == "GREENHOUSE":
             departments = job.get("departments", [])
@@ -269,6 +285,12 @@ def tally_raw_jobs(jobs: list[dict], provider: str) -> dict:
                 dept = cats.get("department", "")
         elif provider == "ASHBY":
             dept = job.get("department") or job.get("team") or ""
+        elif provider == "SMARTRECRUITERS":
+            dept = (
+                ((job.get("department") or {}).get("label"))
+                or ((job.get("function") or {}).get("label"))
+                or ""
+            )
 
         locations = extract_locations_from_raw_job(job, provider)
         category = classify_job(title, locations, dept)

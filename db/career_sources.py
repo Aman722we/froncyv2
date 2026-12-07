@@ -7,6 +7,8 @@ from db.connection import get_pool
 
 async def add_career_source(company_name: str, provider: str, board_token: str, careers_url: str = None) -> int:
     """Add a new company to monitor. Returns new ID."""
+    prov_u = provider.upper()
+    stored_token = board_token.strip() if prov_u == "WORKDAY" else board_token.strip().lower()
     pool = get_pool()
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -15,7 +17,7 @@ async def add_career_source(company_name: str, provider: str, board_token: str, 
             VALUES ($1, $2, $3, $4)
             RETURNING id
             """,
-            company_name, provider.upper(), board_token.lower(), careers_url
+            company_name, prov_u, stored_token, careers_url
         )
         return row["id"]
 
@@ -98,8 +100,8 @@ async def source_already_exists(provider: str, board_token: str) -> bool:
     pool = get_pool()
     async with pool.acquire() as conn:
         val = await conn.fetchval(
-            "SELECT 1 FROM career_sources WHERE provider = $1 AND board_token = $2",
-            provider.upper(), board_token.lower()
+            "SELECT 1 FROM career_sources WHERE provider = $1 AND LOWER(board_token) = LOWER($2)",
+            provider.upper(), board_token.strip()
         )
         return val is not None
 

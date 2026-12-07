@@ -235,7 +235,7 @@ def get_base_url() -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-DATETIME_PROVIDERS = frozenset({"GREENHOUSE", "LEVER", "ASHBY", "APPLE", "GOOGLE"})
+DATETIME_PROVIDERS = frozenset({"GREENHOUSE", "LEVER", "ASHBY", "APPLE", "GOOGLE", "SMARTRECRUITERS"})
 
 
 def format_job_freshness(

@@ -206,7 +206,7 @@ async def _save_career_job(normalized_job: dict, source: dict) -> tuple[int | No
         clean_job_url = clean_job_url[:-13]
 
     precision = normalized_job.get("posted_at_precision") or (
-        "datetime" if provider in ("GREENHOUSE", "LEVER", "ASHBY", "APPLE", "GOOGLE") else "date"
+        "datetime" if provider in ("GREENHOUSE", "LEVER", "ASHBY", "APPLE", "GOOGLE", "SMARTRECRUITERS") else "date"
     )
     pool = get_pool()
     async with pool.acquire() as conn:
@@ -277,7 +277,9 @@ async def sync_one_source(source: dict) -> dict:
         "stale_dropped": 0,
         "non_tech_dropped": 0,
         "errors": 0,
-        "deactivated": 0
+        "deactivated": 0,
+        "last_error": None,
+        "rate_limited": False,
     }
 
     try:
@@ -383,6 +385,8 @@ async def sync_one_source(source: dict) -> dict:
         logger.error(f"Failed to sync {company}: {error_msg}")
         await update_source_check(source_id, success=False, error=error_msg)
         summary["errors"] += 1
+        summary["last_error"] = error_msg
+        summary["rate_limited"] = ("HTTP 429" in error_msg)
 
     return summary
 
@@ -1029,10 +1033,24 @@ async def run_career_sync() -> list[dict]:
             logger.info("Career sync: no active sources configured.")
             return []
 
-        logger.info(f"⚡ Career sync starting: {len(sources)} active sources")
+        from config import settings
+        non_workday = [s for s in sources if (s.get("provider") or "").upper() != "WORKDAY"]
+        workday_all = [s for s in sources if (s.get("provider") or "").upper() == "WORKDAY"]
+        # Rotate Workday boards oldest-checked-first in small batches to avoid Cloudflare bursts
+        workday_all.sort(key=lambda s: (s.get("last_checked_at") is not None, s.get("last_checked_at") or datetime.min.replace(tzinfo=timezone.utc)))
+        workday_batch = workday_all[: max(1, settings.WORKDAY_BATCH_SIZE)] if workday_all else []
+        ordered_sources = non_workday + workday_batch
+
+        logger.info(
+            f"⚡ Career sync starting: {len(ordered_sources)} sources "
+            f"(standard={len(non_workday)}, workday_batch={len(workday_batch)}/{len(workday_all)})"
+        )
         summaries = []
 
-        for source in sources:
+        for idx, source in enumerate(ordered_sources):
+            is_workday = (source.get("provider") or "").upper() == "WORKDAY"
+            if is_workday and idx > len(non_workday):
+                await asyncio.sleep(3.0)
             summary = await sync_one_source(source)
             summaries.append(summary)
             logger.info(
@@ -1040,6 +1058,12 @@ async def run_career_sync() -> list[dict]:
                 f"fetched={summary['fetched']}, new={summary['new']}, "
                 f"dupes={summary['duplicates']}, errors={summary['errors']}"
             )
+            if is_workday and summary.get("rate_limited"):
+                logger.warning(
+                    f"🛑 Workday 429 circuit breaker tripped on {source['company_name']}; "
+                    f"skipping remaining Workday batch for this cycle."
+                )
+                break
 
         total_new = sum(s["new"] for s in summaries)
         logger.info(f"⚡ Career sync complete. Total new jobs: {total_new}")

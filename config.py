@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     JOB_INGEST_MAX_AGE_DAYS: int = 7       # Drop jobs older than 7 days at gatekeeper (pre-LLM)
     JOB_RETENTION_DAYS: int = 14          # Decoupled DB retention: soft-delete jobs after 14 days
     ALERT_FRESHNESS_MAX_HOURS: int = 24    # Only trigger real-time instant alerts for jobs <= 24h old with verified ATS timestamp
+    WORKDAY_BATCH_SIZE: int = 5            # Max Workday portals scanned per hourly cycle (rotating oldest-first)
+    WORKDAY_MAX_DETAILS_PER_RUN: int = 15  # Max detail GETs per Workday board per run (caps first-sync bursts)
+    WORKDAY_PROXY_URL: str = ""            # Optional proxy URL for Workday requests only
 
     # Development Overrides
     DEV_TELEGRAM_BOT_TOKEN: str = ""

@@ -11,6 +11,7 @@ asyncpg
 # AI (NVIDIA NIM - OpenAI compatible)
 openai
 httpx
+curl-cffi
 
 # Job data
 feedparser

@@ -637,11 +637,12 @@ async def addsource_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not args or len(args) < 3:
         await update.message.reply_text(
             "<b>Usage:</b> /addsource <provider> <board_token> <Company Name>\n\n"
-            "<b>Providers:</b> GREENHOUSE, LEVER, ASHBY, WORKDAY, AMAZON, APPLE, GOOGLE\n\n"
+            "<b>Providers:</b> GREENHOUSE, LEVER, ASHBY, WORKDAY, SMARTRECRUITERS, AMAZON, APPLE, GOOGLE\n\n"
             "<b>Examples:</b>\n"
             "<code>/addsource GREENHOUSE gatherai Gather AI</code>\n"
             "<code>/addsource LEVER notion Notion</code>\n"
             "<code>/addsource ASHBY linear Linear</code>\n"
+            "<code>/addsource SMARTRECRUITERS Swiggy Swiggy</code>\n"
             "<code>/addsource WORKDAY accenture.wd103/AccentureCareers Accenture</code>\n"
             "<code>/addsource AMAZON software-development/IND Amazon India</code>\n"
             "<code>/addsource APPLE software/india-INDC Apple India</code>\n"
@@ -651,8 +652,8 @@ async def addsource_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     
     provider = args[0].upper()
-    if provider not in ("GREENHOUSE", "LEVER", "ASHBY", "WORKDAY", "AMAZON", "APPLE", "GOOGLE"):
-        await update.message.reply_text(f"❌ Unknown provider: <code>{provider}</code>. Use GREENHOUSE, LEVER, ASHBY, WORKDAY, AMAZON, APPLE, or GOOGLE.", parse_mode="HTML")
+    if provider not in ("GREENHOUSE", "LEVER", "ASHBY", "WORKDAY", "SMARTRECRUITERS", "AMAZON", "APPLE", "GOOGLE"):
+        await update.message.reply_text(f"❌ Unknown provider: <code>{provider}</code>. Use GREENHOUSE, LEVER, ASHBY, WORKDAY, SMARTRECRUITERS, AMAZON, APPLE, or GOOGLE.", parse_mode="HTML")
         return
     
     board_token = args[1].strip()
@@ -719,11 +720,11 @@ async def bulkadd_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             continue
             
         provider = parts[0].upper()
-        if provider not in ("GREENHOUSE", "LEVER", "ASHBY", "WORKDAY", "AMAZON", "APPLE", "GOOGLE"):
+        if provider not in ("GREENHOUSE", "LEVER", "ASHBY", "WORKDAY", "SMARTRECRUITERS", "AMAZON", "APPLE", "GOOGLE"):
             errors.append(f"Line {i+1}: Unknown provider {provider}")
             continue
             
-        board_token = parts[1].lower()
+        board_token = parts[1].strip() if provider == "WORKDAY" else parts[1].strip().lower()
         company_name = " ".join(parts[2:])
         
         try:
