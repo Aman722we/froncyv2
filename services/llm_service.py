@@ -23,16 +23,24 @@ def get_mode_for_plan(plan: str) -> LLMMode:
     return LLMMode.FAST
 
 
+import re
 import time
 
 _key_cooldowns = {}
+_dead_keys: set[str] = set()
 _rr_index_8b = 0
 _rr_index_70b = 0
 
-def _get_client(mode: LLMMode, timeout: float = 60.0) -> tuple[AsyncOpenAI, str]:
-    """Get the appropriate OpenAI client and model name for the mode. Supports round-robin multi-key."""
-    global _rr_index_8b, _rr_index_70b
-    
+_DEAD_KEY_PHRASES = (
+    "organization has been restricted",
+    "account has been deactivated",
+    "invalid_api_key",
+    "invalid api key",
+)
+
+
+def _select_live_keys_and_model(mode: LLMMode) -> tuple[list[str], str, bool]:
+    """Return active (non-dead) API keys and model for the given LLMMode."""
     if mode == LLMMode.QUALITY:
         keys_str = settings.NVIDIA_API_KEY_70B
         model = settings.NVIDIA_MODEL_70B
@@ -45,10 +53,53 @@ def _get_client(mode: LLMMode, timeout: float = 60.0) -> tuple[AsyncOpenAI, str]
     keys = [k.strip() for k in keys_str.split(",") if k.strip()]
     if not keys:
         raise ValueError("No API keys configured.")
+    live_keys = [k for k in keys if k not in _dead_keys]
+    if not live_keys:
+        raise RuntimeError("All configured LLM API keys are restricted or invalid.")
+    return live_keys, model, is_8b
 
+
+def _handle_llm_key_error(client, err: Exception) -> str:
+    """
+    Classify API key errors and update key state:
+    - 'rate_limit': puts key into temporary cooldown
+    - 'dead_key': blacklists restricted/unauthorized key from rotation
+    - 'other': non-key transient/parse error
+    """
+    err_str = str(err)
+    err_lower = err_str.lower()
+    used_key = getattr(client, "_used_api_key", None)
+    status_code = getattr(err, "status_code", None)
+
+    if status_code in (401, 403) or any(phrase in err_lower for phrase in _DEAD_KEY_PHRASES):
+        if used_key:
+            _dead_keys.add(used_key)
+        logger.error(
+            f"Disabling restricted/invalid LLM key ending in ...{used_key[-6:] if used_key else '??'}: {err_str}"
+        )
+        return "dead_key"
+
+    if status_code == 429 or "429" in err_str or "rate limit" in err_lower:
+        match = re.search(r"try again in ([\d\.]+)s", err_str)
+        wait_sec = float(match.group(1)) if match else 15.0
+        if used_key:
+            _key_cooldowns[used_key] = time.time() + wait_sec + 1.0
+        logger.warning(
+            f"LLM Rate limit hit on key ending in ...{used_key[-6:] if used_key else '??'}. Key cooldown {wait_sec + 1.0:.1f}s."
+        )
+        return "rate_limit"
+
+    return "other"
+
+
+def _get_client(mode: LLMMode, timeout: float = 60.0) -> tuple[AsyncOpenAI, str]:
+    """Get the appropriate OpenAI client and model name for the mode. Supports round-robin multi-key."""
+    global _rr_index_8b, _rr_index_70b
+
+    keys, model, is_8b = _select_live_keys_and_model(mode)
     now = time.time()
     start_idx = _rr_index_8b if is_8b else _rr_index_70b
-    
+
     selected_key = None
     for i in range(len(keys)):
         idx = (start_idx + i) % len(keys)
@@ -60,9 +111,9 @@ def _get_client(mode: LLMMode, timeout: float = 60.0) -> tuple[AsyncOpenAI, str]
             else:
                 _rr_index_70b = (idx + 1) % len(keys)
             break
-            
+
     if not selected_key:
-        # All keys on cooldown, pick the one freeing up earliest to avoid crashing
+        # All live keys on cooldown, pick the one freeing up earliest to avoid crashing
         selected_key = min(keys, key=lambda k: _key_cooldowns.get(k, 0.0))
 
     client = AsyncOpenAI(
@@ -78,28 +129,16 @@ def _get_client(mode: LLMMode, timeout: float = 60.0) -> tuple[AsyncOpenAI, str]
 async def _get_available_client(mode: LLMMode, timeout: float = 60.0) -> tuple[AsyncOpenAI, str]:
     """
     Get the next available OpenAI client using round-robin.
-    If all keys are on cooldown, waits/sleeps until the earliest key becomes available.
-    Guarantees it never returns or calls a key while it is in cooldown.
+    If all live keys are on cooldown, waits/sleeps until the earliest key becomes available.
+    Raises RuntimeError immediately if all configured keys are marked dead/restricted.
     """
     global _rr_index_8b, _rr_index_70b
-    
-    if mode == LLMMode.QUALITY:
-        keys_str = settings.NVIDIA_API_KEY_70B
-        model = settings.NVIDIA_MODEL_70B
-        is_8b = False
-    else:
-        keys_str = settings.NVIDIA_API_KEY_8B
-        model = settings.NVIDIA_MODEL_8B
-        is_8b = True
-
-    keys = [k.strip() for k in keys_str.split(",") if k.strip()]
-    if not keys:
-        raise ValueError("No API keys configured.")
 
     while True:
+        keys, model, is_8b = _select_live_keys_and_model(mode)
         now = time.time()
         start_idx = _rr_index_8b if is_8b else _rr_index_70b
-        
+
         selected_key = None
         for i in range(len(keys)):
             idx = (start_idx + i) % len(keys)
@@ -111,7 +150,7 @@ async def _get_available_client(mode: LLMMode, timeout: float = 60.0) -> tuple[A
                 else:
                     _rr_index_70b = (idx + 1) % len(keys)
                 break
-                
+
         if selected_key:
             client = AsyncOpenAI(
                 base_url=settings.NVIDIA_BASE_URL,
@@ -122,7 +161,7 @@ async def _get_available_client(mode: LLMMode, timeout: float = 60.0) -> tuple[A
             client._used_api_key = selected_key
             return client, model
 
-        # All keys are currently cooling down. Pause and wait!
+        # All live keys are currently cooling down. Pause and wait!
         earliest_expiry = min(_key_cooldowns.get(k, 0.0) for k in keys)
         wait_seconds = max(0.5, earliest_expiry - now)
         logger.info(f"⏳ All {len(keys)} LLM keys are on cooldown. Pausing scraper for {wait_seconds + 0.5:.1f}s until next key is ready...")
@@ -240,16 +279,8 @@ Write the cover letter now:"""
             return result
 
         except Exception as e:
-            err_str = str(e)
-            if "429" in err_str or "Rate limit" in err_str:
-                import re
-                import time
-                match = re.search(r"try again in ([\d\.]+)s", err_str)
-                wait_sec = float(match.group(1)) if match else 15.0
-                used_key = getattr(client, '_used_api_key', None)
-                if used_key:
-                    _key_cooldowns[used_key] = time.time() + wait_sec + 1.0
-                logger.warning(f"Cover letter rate limit hit on Groq key. Circuit breaker active for {wait_sec + 1.0:.1f}s. Rotating to next key...")
+            kind = _handle_llm_key_error(client, e)
+            if kind in ("rate_limit", "dead_key"):
                 continue
 
             logger.error(f"LLM API error during cover letter gen (attempt {attempt + 1}): {e}")
@@ -1002,8 +1033,12 @@ Do NOT include markdown formatting or backticks, just the raw JSON.
     max_attempts = max(40, len(keys) * 3)
 
     for attempt in range(max_attempts):
-        # Always get an available client — if all keys are on cooldown, waits automatically!
-        client, model = await _get_available_client(LLMMode.FAST, timeout=45.0)
+        # Always get an available client — if all live keys are on cooldown, waits automatically!
+        try:
+            client, model = await _get_available_client(LLMMode.FAST, timeout=45.0)
+        except RuntimeError as e:
+            logger.error(f"Aborting job metadata extraction: {e}")
+            break
         try:
             response = await client.chat.completions.create(
                 model=model,
@@ -1077,15 +1112,8 @@ Do NOT include markdown formatting or backticks, just the raw JSON.
                 "is_fresher_friendly": is_fresher_friendly,
             }
         except Exception as e:
-            err_str = str(e)
-            if "429" in err_str or "Rate limit" in err_str:
-                import re
-                match = re.search(r"try again in ([\d\.]+)s", err_str)
-                wait_sec = float(match.group(1)) if match else 15.0
-                used_key = getattr(client, '_used_api_key', None)
-                if used_key:
-                    _key_cooldowns[used_key] = time.time() + wait_sec + 1.0
-                logger.warning(f"LLM Rate limit hit on key ending in ...{used_key[-6:] if used_key else '??'}. Key cooldown {wait_sec + 1.0:.1f}s.")
+            kind = _handle_llm_key_error(client, e)
+            if kind in ("rate_limit", "dead_key"):
                 continue
 
             logger.warning(f"Failed to extract job metadata (attempt {attempt + 1}): {e}")
