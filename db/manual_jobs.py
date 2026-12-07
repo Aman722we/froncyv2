@@ -105,9 +105,11 @@ async def get_manual_jobs(
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT * FROM manual_jobs
-            WHERE is_active = TRUE
-            ORDER BY posted_at DESC
+            SELECT m.*, COALESCE(c.is_aggregator, FALSE) AS is_aggregator
+            FROM manual_jobs m
+            LEFT JOIN companies c ON m.company_id = c.id
+            WHERE m.is_active = TRUE
+            ORDER BY m.posted_at DESC
             LIMIT $1 OFFSET $2
             """,
             limit,
@@ -124,6 +126,148 @@ async def get_manual_jobs(
         return [dict(j) for j in result]
 
 
+def _select_digest_candidates_sync(
+    user: dict,
+    all_jobs: list[dict],
+    excluded_ids: set[int],
+    active_follows: set[int],
+    now_utc: datetime,
+    max_age_days: float,
+    min_role_alignment: int,
+    min_score: int,
+) -> dict:
+    """
+    Pure CPU pipeline for RFC-015 Release 1 digest filtering & scoring (runs off event loop).
+    Applies: age -> aggregator exclusion -> location_pref -> role alignment -> score floor ->
+    push suppression (YOE + creative + title-tech) -> 3d/seen dedupe -> sort.
+    Does NOT mutate input job dicts.
+    """
+    from datetime import timedelta
+    from utils.messages import compute_manual_job_match
+    from utils.geo_classifier import matches_user_location_pref
+    from services.career_sync import should_suppress_push_alert
+
+    stats = {
+        "raw": len(all_jobs),
+        "after_age": 0,
+        "after_agg": 0,
+        "after_loc": 0,
+        "after_role": 0,
+        "after_score": 0,
+        "after_suppress": 0,
+        "after_dedupe": 0,
+    }
+    user_role_info = resolve_user_stream(user.get("role_pref") or "other", user.get("skills") or [])
+    user_loc_pref = user.get("location_pref")
+    kept: list[dict] = []
+
+    for job in all_jobs:
+        posted = job.get("posted_at")
+        if posted is not None:
+            if posted.tzinfo is None:
+                posted = posted.replace(tzinfo=timezone.utc)
+            if (now_utc - posted).total_seconds() / 86400.0 > max_age_days:
+                continue
+        stats["after_age"] += 1
+
+        if job.get("is_aggregator") is True and job.get("company_id") not in active_follows:
+            continue
+        stats["after_agg"] += 1
+
+        if not matches_user_location_pref(user_loc_pref, job):
+            continue
+        stats["after_loc"] += 1
+
+        if user_role_info["stream"] != "other" and compute_role_alignment(user_role_info, job) < min_role_alignment:
+            continue
+        stats["after_role"] += 1
+
+        match = compute_manual_job_match(user, job)
+        score = match.get("score", 0)
+        if score < min_score:
+            continue
+        stats["after_score"] += 1
+
+        if should_suppress_push_alert(user, job, match, active_follows):
+            continue
+        stats["after_suppress"] += 1
+
+        if job["id"] in excluded_ids:
+            continue
+        stats["after_dedupe"] += 1
+
+        jc = dict(job)
+        jc["_match_score"] = score
+        jc["_is_followed"] = bool(jc.get("company_id") and jc.get("company_id") in active_follows)
+        kept.append(jc)
+
+    kept.sort(
+        key=lambda j: (
+            1 if j.get("_is_followed") else 0,
+            j.get("_match_score", 0),
+            j.get("posted_at") or now_utc,
+        ),
+        reverse=True,
+    )
+
+    cutoff_24h = now_utc - timedelta(hours=24)
+    matched_new_24h = 0
+    for j in kept:
+        ts = j.get("first_seen_at") or j.get("posted_at")
+        if ts is not None:
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if ts >= cutoff_24h:
+                matched_new_24h += 1
+
+    return {"jobs": kept, "stats": stats, "matched_new_24h": matched_new_24h}
+
+
+async def get_digest_candidates(
+    user: dict,
+    seen_job_ids: list[int] | None = None,
+    exclude_sent_within_days: int = 3,
+    user_follows: set[int] | None = None,
+    bot_id: int = 1,
+    now_utc: datetime | None = None,
+) -> dict:
+    """
+    RFC-015 gated Digest selector: pulls top 250 active jobs (joined with companies),
+    applies all Release 1 quality gates off the event loop, and returns sorted eligible
+    candidates plus gate telemetry counts and post-dedupe matched_new_24h count.
+    """
+    import asyncio
+    from config import settings
+
+    effective_bot_id = user.get("bot_id") or bot_id
+    all_jobs, recent_sent = await asyncio.gather(
+        get_manual_jobs(limit=250, offset=0),
+        get_recently_sent_jobs(user.get("telegram_id"), days=exclude_sent_within_days, bot_id=effective_bot_id),
+    )
+    if not all_jobs:
+        empty_stats = {
+            "raw": 0, "after_age": 0, "after_agg": 0, "after_loc": 0,
+            "after_role": 0, "after_score": 0, "after_suppress": 0, "after_dedupe": 0,
+        }
+        return {"jobs": [], "stats": empty_stats, "matched_new_24h": 0}
+
+    excluded_ids = (set(recent_sent) if recent_sent else set()) | (set(seen_job_ids) if seen_job_ids else set())
+    active_follows = set(user_follows) if user_follows else set()
+    ref_now = now_utc or datetime.now(timezone.utc)
+
+    return await asyncio.to_thread(
+        _select_digest_candidates_sync,
+        user,
+        all_jobs,
+        excluded_ids,
+        active_follows,
+        ref_now,
+        float(settings.JOB_INGEST_MAX_AGE_DAYS),
+        int(settings.DIGEST_MIN_ROLE_ALIGNMENT),
+        int(settings.DIGEST_MIN_SCORE),
+    )
+
+
 async def get_personalized_manual_jobs(
     user: dict, 
     seen_job_ids: list[int] = None, 
@@ -131,13 +275,27 @@ async def get_personalized_manual_jobs(
     exclude_sent_within_days: int = None,
     max_age_days: int = None,
     ignore_role_filter: bool = False,
-    bot_id: int = 1
+    bot_id: int = 1,
+    for_digest: bool = False,
+    user_follows: set[int] | None = None,
 ) -> list[dict]:
     """
-    Fetch all active manual jobs, score them based on user skills/experience/batch,
-    filter to selected role niche, prioritize unseen/un-sent jobs, and gracefully
-    fall back to active role matches so the feed is never unexpectedly empty.
+    Fetch active manual jobs, score and rank them for a user.
+    When for_digest=True and settings.DIGEST_QUALITY_GATES is enabled, uses the strict
+    RFC-015 Release 1 digest pipeline (no aggregator spam, no <45 padding).
+    Browse (/jobs) and flag-off runs retain existing broad selection behavior.
     """
+    from config import settings
+    if for_digest and getattr(settings, "DIGEST_QUALITY_GATES", False):
+        res = await get_digest_candidates(
+            user=user,
+            seen_job_ids=seen_job_ids,
+            exclude_sent_within_days=3 if exclude_sent_within_days is None else exclude_sent_within_days,
+            user_follows=user_follows,
+            bot_id=bot_id,
+        )
+        return res["jobs"][:limit]
+
     if seen_job_ids is None:
         seen_job_ids = []
 

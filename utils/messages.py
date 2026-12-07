@@ -496,6 +496,9 @@ def _matches_skill(user_skill_set: set[str], jskill_raw: str) -> bool:
     return False
 
 
+MATCH_EXP_GAP_CAP = 45
+
+
 def compute_manual_job_match(user: dict, job: dict) -> dict:
     """
     Compute match score for manual jobs using 5 signals:
@@ -690,10 +693,10 @@ def compute_manual_job_match(user: dict, job: dict) -> dict:
     if (job_skills or job_desc) and matched_count == 0:
         raw_score = min(raw_score, 30)
 
-    # Gate 3: Experience Gap Cap (gap >= 2 years) -> Max 45%
+    # Gate 3: Experience Gap Cap (gap >= 2 years) -> Max MATCH_EXP_GAP_CAP (45%)
     try:
         if float(min_yoe) - float(u_exp_years) >= 2:
-            raw_score = min(raw_score, 45)
+            raw_score = min(raw_score, MATCH_EXP_GAP_CAP)
     except Exception:
         pass
 
@@ -907,6 +910,9 @@ def format_daily_feed_message(
                    (e.g. "70% of your matched jobs require TypeScript").
     """
     # ── Freshness header (Phase 1) ──────────────────────────────────────
+    from config import settings
+    use_gates = getattr(settings, "DIGEST_QUALITY_GATES", False)
+
     freshness_line = ""
     if new_jobs and new_jobs.get("total", 0) > 0:
         n = new_jobs["total"]
@@ -917,7 +923,17 @@ def format_daily_feed_message(
             "━━━━━━━━━━━━━━━━━━\n\n"
         )
 
-    header = freshness_line + "📅 *Your Curated Daily Feed*\n"
+    if use_gates:
+        if len(jobs) == 1:
+            feed_title = "📅 *Today's Top Match*\n"
+        elif len(jobs) == 2:
+            feed_title = "📅 *Today's 2 Matches*\n"
+        else:
+            feed_title = "📅 *Your Curated Daily Feed*\n"
+    else:
+        feed_title = "📅 *Your Curated Daily Feed*\n"
+
+    header = freshness_line + feed_title
     header += "━━━━━━━━━━━━━━━━━━\n\n"
 
     top_picks = jobs[:5]

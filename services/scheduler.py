@@ -3,6 +3,8 @@ APScheduler setup — daily alerts, evening digest, weekly scorecard.
 Scraping has been removed. All jobs are manually curated via the admin panel.
 """
 import asyncio
+import hashlib
+import math
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from loguru import logger
@@ -25,6 +27,114 @@ def set_bot_app(app):
 
 
 
+def _daily_tiebreaker(user_id: int, today_str: str, job_id: int) -> int:
+    """Deterministic daily rotation key per (user, date, job) so no fixed user always loses ties."""
+    digest = hashlib.sha256(f"{today_str}:{user_id}:{job_id}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big")
+
+
+def _compute_matched_new_24h(jobs: list[dict], now_utc) -> dict:
+    """Count jobs among the actually delivered set discovered or posted within the last 24h."""
+    from datetime import timedelta, timezone
+    cutoff = now_utc - timedelta(hours=24)
+    total = 0
+    remote = 0
+    for j in jobs:
+        ts = j.get("first_seen_at") or j.get("posted_at")
+        if ts is None:
+            continue
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if ts >= cutoff:
+            total += 1
+            loc_str = (j.get("location") or "").lower()
+            wp = (j.get("workplace_type") or "").lower()
+            if "remote" in wp or "remote" in loc_str:
+                remote += 1
+    return {"total": total, "remote": remote}
+
+
+def _apply_digest_repeat_cap(
+    user_entries: list[dict],
+    max_share: float,
+    today_str: str,
+) -> dict[tuple[int, int], list[dict]]:
+    """
+    Fairly cap any single unfollowed job to at most max(2, ceil(N * max_share)) digests in a batch.
+    - Never drops jobs in small batches (1 or 2 users) because cap floor is 2.
+    - Never evicts a followed company or removes a job if doing so would leave a user with < 2 jobs.
+    - Ranks claimants by (match_score DESC, deterministic daily rotation DESC) and backfills evicted
+      slots from each user's remaining eligible candidates.
+    Returns mapping (telegram_id, bot_id) -> final list of jobs (up to entry['limit']).
+    """
+    n_users = len(user_entries)
+    if n_users == 0:
+        return {}
+
+    max_per_job = max(2, math.ceil(n_users * max_share))
+    assigned: dict[tuple[int, int], list[dict]] = {}
+    remaining: dict[tuple[int, int], list[dict]] = {}
+    limits: dict[tuple[int, int], int] = {}
+    follows_by_key: dict[tuple[int, int], set[int]] = {}
+
+    for entry in user_entries:
+        u = entry["user"]
+        key = (u["telegram_id"], entry.get("bot_id", u.get("bot_id", 1)))
+        lim = entry["limit"]
+        cands = list(entry["candidates"])
+        assigned[key] = cands[:lim]
+        remaining[key] = cands[lim:]
+        limits[key] = lim
+        follows_by_key[key] = entry.get("follows") or set()
+
+    # Track total appearances across assigned digests
+    from collections import defaultdict
+    job_claimants: dict[int, list[tuple[tuple[int, int], dict]]] = defaultdict(list)
+    for key, jobs in assigned.items():
+        for j in jobs:
+            job_claimants[j["id"]].append((key, j))
+
+    # Process most heavily overlapping jobs first
+    over_cap_ids = sorted(
+        [jid for jid, cl in job_claimants.items() if len(cl) > max_per_job],
+        key=lambda jid: len(job_claimants[jid]),
+        reverse=True,
+    )
+
+    for jid in over_cap_ids:
+        claimants = job_claimants[jid]
+        if len(claimants) <= max_per_job:
+            continue
+
+        # Followers keep the job regardless; unfollowed claimants compete fairly
+        kept_followers = [(k, j) for k, j in claimants if j.get("company_id") in follows_by_key[k]]
+        competitors = [(k, j) for k, j in claimants if j.get("company_id") not in follows_by_key[k]]
+        unfollowed_slots = max(0, max_per_job - len(kept_followers))
+
+        competitors.sort(
+            key=lambda item: (item[1].get("_match_score", 0), _daily_tiebreaker(item[0][0], today_str, jid)),
+            reverse=True,
+        )
+
+        # Try evicting excess lowest-ranked competitors where doing so keeps >= 2 total jobs
+        for key, _ in competitors[unfollowed_slots:]:
+            cur_list = assigned[key]
+            rem_list = remaining[key]
+            if len(cur_list) + len(rem_list) <= 2:
+                continue  # Bypass cap to avoid starving users with 1-2 matches
+
+            # Remove jid and promote first remaining backup that isn't already over cap
+            assigned[key] = [x for x in cur_list if x["id"] != jid]
+            while len(assigned[key]) < limits[key] and rem_list:
+                nxt = rem_list.pop(0)
+                if len(job_claimants[nxt["id"]]) < max_per_job or nxt.get("company_id") in follows_by_key[key]:
+                    assigned[key].append(nxt)
+                    job_claimants[nxt["id"]].append((key, nxt))
+                    break
+
+    return assigned
+
+
 async def _send_daily_alerts():
     """Background task: send daily job digest to all users at their alert time."""
     try:
@@ -36,6 +146,8 @@ async def _send_daily_alerts():
         # Get current time in IST (e.g. "13:00")
         ist = ZoneInfo('Asia/Kolkata')
         now_ist = datetime.now(ist)
+        now_utc = datetime.now(timezone.utc)
+        today_str = now_ist.strftime("%Y-%m-%d")
         # ⚠️ TEST MODE: round to nearest 5-minute slot (normally 10)
         minute = (now_ist.minute // 5) * 5
         current_time_str = f"{now_ist.hour:02d}:{minute:02d}"
@@ -49,7 +161,7 @@ async def _send_daily_alerts():
                 """
                 SELECT telegram_id, bot_id, skills, location_pref, plan,
                        experience_level, batch_year, role_pref, is_trial, trial_expires_at,
-                       silent_night_mode
+                       silent_night_mode, is_blocked, alerts_paused_until
                 FROM users
                 WHERE is_onboarded = TRUE AND alert_time = $1
                 AND (is_deleted IS NULL OR is_deleted = FALSE)
@@ -69,89 +181,198 @@ async def _send_daily_alerts():
             return
 
         sent_count = 0
-        from db.manual_jobs import get_personalized_manual_jobs, count_manual_jobs
-        
-        # Total count is needed for the "+X more jobs" footer
-        total_active_jobs = await count_manual_jobs()
-
+        from db.manual_jobs import (
+            get_personalized_manual_jobs,
+            get_digest_candidates,
+            get_seen_jobs,
+            log_jobs_sent,
+            count_manual_jobs,
+            count_new_jobs_since,
+        )
+        from db.users import record_digest_delivery_outcome
         from utils.helpers import get_effective_plan
         from db.company_prefs import load_all_active_company_prefs
         from utils.visibility import is_job_visible_to_user
-        all_user_mutes, all_user_follows = await load_all_active_company_prefs()
+        from utils.messages import format_daily_feed_message
+        from utils import keyboards
+        from utils.safe_send import safe_send_message
 
+        # Total count is needed for the "+X more jobs" footer
+        total_active_jobs = await count_manual_jobs()
+        all_user_mutes, all_user_follows = await load_all_active_company_prefs()
+        use_gates = getattr(settings, "DIGEST_QUALITY_GATES", False)
+
+        if not use_gates:
+            # Legacy behavior preserved identically when DIGEST_QUALITY_GATES is False
+            for user in users:
+                try:
+                    user_record = dict(user)
+                    plan = get_effective_plan(user_record)
+                    bot_id = user.get("bot_id", 1)
+                    user_dict = {
+                        "telegram_id": user["telegram_id"],
+                        "bot_id": bot_id,
+                        "skills": user.get("skills") or [],
+                        "location_pref": user.get("location_pref") or "remote",
+                        "plan": plan,
+                        "experience_level": user.get("experience_level") or "0",
+                        "batch_year": user.get("batch_year"),
+                        "role_pref": user.get("role_pref") or "fullstack",
+                    }
+
+                    feed_limit = 8 if plan in ("pro", "proplus", "premium", "trial") else 5
+                    jobs = await get_personalized_manual_jobs(user_dict, limit=feed_limit, bot_id=bot_id)
+                    if not jobs:
+                        continue
+
+                    u_mutes = all_user_mutes.get(user["telegram_id"], set())
+                    u_follows = all_user_follows.get(user["telegram_id"], set())
+                    jobs = [j for j in jobs if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="digest", now_utc=now_ist)]
+                    if not jobs:
+                        continue
+
+                    if u_follows:
+                        jobs.sort(key=lambda j: (0 if j.get("company_id") in u_follows else 1))
+
+                    new_jobs = await count_new_jobs_since(now_utc - timedelta(hours=24))
+                    pro_delivered = 0
+                    if plan == "free":
+                        from db.tracker import count_pro_delivered_jobs
+                        pro_delivered = await count_pro_delivered_jobs([j["id"] for j in jobs])
+
+                    msg = format_daily_feed_message(jobs, plan, total_active_jobs, user=user_dict, new_jobs=new_jobs, pro_delivered_count=pro_delivered)
+                    kb = keyboards.daily_feed_keyboard(jobs, plan)
+
+                    target_app = get_app_for_bot_id(bot_id) or _bot_app
+                    is_night = (now_ist.hour >= 22 or now_ist.hour < 8)
+                    silent_delivery = is_night and user.get("silent_night_mode", True)
+
+                    sent_msg = await safe_send_message(
+                        bot=target_app.bot,
+                        chat_id=user["telegram_id"],
+                        text=msg,
+                        reply_markup=kb,
+                        parse_mode="MarkdownV2",
+                        disable_notification=silent_delivery,
+                        disable_web_page_preview=True,
+                        bot_id=bot_id,
+                    )
+                    if sent_msg:
+                        sent_count += 1
+                except Exception as e:
+                    logger.error(f"Failed to send alert to {user['telegram_id']}: {e}")
+
+            logger.info(f"📬 Daily alerts sent to {sent_count}/{len(users)} users")
+            return
+
+        # RFC-015 Release 1 gated pipeline
+        user_entries = []
         for user in users:
             try:
                 user_record = dict(user)
                 plan = get_effective_plan(user_record)
-                
                 bot_id = user.get("bot_id", 1)
-                # Build a proper user dict that compute_manual_job_match expects
+                uid = user["telegram_id"]
                 user_dict = {
-                    "telegram_id": user["telegram_id"],
+                    "telegram_id": uid,
                     "bot_id": bot_id,
-                    "skills": user["skills"] or [],
-                    "location_pref": user["location_pref"] or "remote",
+                    "skills": user.get("skills") or [],
+                    "location_pref": user.get("location_pref") or "all",
                     "plan": plan,
-                    "experience_level": user["experience_level"] or "0",
-                    "batch_year": user["batch_year"],
-                    "role_pref": user["role_pref"] or "fullstack",
+                    "experience_level": user.get("experience_level") or "0",
+                    "batch_year": user.get("batch_year"),
+                    "role_pref": user.get("role_pref") or "fullstack",
+                    "is_blocked": user.get("is_blocked", False),
+                    "alerts_paused_until": user.get("alerts_paused_until"),
                 }
-
                 feed_limit = 8 if plan in ("pro", "proplus", "premium", "trial") else 5
-                jobs = await get_personalized_manual_jobs(user_dict, limit=feed_limit, bot_id=bot_id)
+                u_mutes = all_user_mutes.get(uid, set())
+                u_follows = all_user_follows.get(uid, set())
+                seen_ids = await get_seen_jobs(uid, bot_id=bot_id)
+
+                res = await get_digest_candidates(
+                    user=user_dict,
+                    seen_job_ids=seen_ids,
+                    exclude_sent_within_days=3,
+                    user_follows=u_follows,
+                    bot_id=bot_id,
+                    now_utc=now_utc,
+                )
+                visible_cands = [
+                    j for j in res["jobs"]
+                    if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="digest", now_utc=now_ist)
+                ]
+                st = res["stats"]
+                logger.info(
+                    f"[DigestGates] user={uid} raw={st['raw']} age={st['after_age']} agg={st['after_agg']} "
+                    f"loc={st['after_loc']} role={st['after_role']} score={st['after_score']} "
+                    f"suppress={st['after_suppress']} dedupe={st['after_dedupe']} visible={len(visible_cands)}"
+                )
+                user_entries.append({
+                    "raw_user": user,
+                    "user": user_dict,
+                    "plan": plan,
+                    "bot_id": bot_id,
+                    "limit": feed_limit,
+                    "follows": u_follows,
+                    "candidates": visible_cands,
+                })
+            except Exception as e:
+                logger.error(f"Failed preparing gated digest for {user['telegram_id']}: {e}")
+
+        assigned_map = _apply_digest_repeat_cap(
+            user_entries=user_entries,
+            max_share=float(settings.DIGEST_MAX_JOB_SHARE),
+            today_str=today_str,
+        )
+
+        for entry in user_entries:
+            uid = entry["user"]["telegram_id"]
+            bot_id = entry["bot_id"]
+            plan = entry["plan"]
+            jobs = assigned_map.get((uid, bot_id), [])
+            try:
                 if not jobs:
+                    logger.info(f"[DigestSkipped] user={uid} reason=zero_matches")
+                    await record_digest_delivery_outcome(uid, bot_id, 0)
                     continue
 
-                u_mutes = all_user_mutes.get(user["telegram_id"], set())
-                u_follows = all_user_follows.get(user["telegram_id"], set())
-                jobs = [j for j in jobs if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="digest", now_utc=now_ist)]
-                if not jobs:
-                    continue
-
-                if u_follows:
-                    jobs.sort(key=lambda j: (0 if j.get("company_id") in u_follows else 1))
-
-                # Freshness count since the user's last alert reset time
-                from db.manual_jobs import count_new_jobs_since
-                new_jobs = await count_new_jobs_since(datetime.now(timezone.utc) - timedelta(hours=24))
-
-                # Format alert message with the new Daily Feed UI
-                from utils.messages import format_daily_feed_message
-                from utils import keyboards
-
+                new_jobs = _compute_matched_new_24h(jobs, now_utc)
                 pro_delivered = 0
                 if plan == "free":
                     from db.tracker import count_pro_delivered_jobs
                     pro_delivered = await count_pro_delivered_jobs([j["id"] for j in jobs])
 
-                msg = format_daily_feed_message(jobs, plan, total_active_jobs, user=user_dict, new_jobs=new_jobs, pro_delivered_count=pro_delivered)
+                msg = format_daily_feed_message(
+                    jobs, plan, total_active_jobs,
+                    user=entry["user"], new_jobs=new_jobs, pro_delivered_count=pro_delivered,
+                )
                 kb = keyboards.daily_feed_keyboard(jobs, plan)
 
-                from utils.safe_send import safe_send_message
-                bot_id = user.get("bot_id", 1)
                 target_app = get_app_for_bot_id(bot_id) or _bot_app
-
-                # Silent night check (10 PM to 8 AM IST)
                 is_night = (now_ist.hour >= 22 or now_ist.hour < 8)
-                silent_delivery = is_night and user.get("silent_night_mode", True)
+                silent_delivery = is_night and entry["raw_user"].get("silent_night_mode", True)
 
                 sent_msg = await safe_send_message(
                     bot=target_app.bot,
-                    chat_id=user["telegram_id"],
+                    chat_id=uid,
                     text=msg,
                     reply_markup=kb,
                     parse_mode="MarkdownV2",
                     disable_notification=silent_delivery,
                     disable_web_page_preview=True,
-                    bot_id=bot_id
+                    bot_id=bot_id,
                 )
                 if sent_msg:
                     sent_count += 1
-
+                    await log_jobs_sent(uid, [j["id"] for j in jobs], bot_id=bot_id, source="feed")
+                    await record_digest_delivery_outcome(uid, bot_id, len(jobs))
+                    scores = [j.get("_match_score") for j in jobs]
+                    logger.info(f"[DigestDelivered] user={uid} count={len(jobs)} scores={scores}")
             except Exception as e:
-                logger.error(f"Failed to send alert to {user['telegram_id']}: {e}")
+                logger.error(f"Failed to send gated digest to {uid}: {e}")
 
-        logger.info(f"📬 Daily alerts sent to {sent_count}/{len(users)} users")
+        logger.info(f"📬 Daily alerts sent to {sent_count}/{len(users)} users (gated=True)")
 
     except Exception as e:
         logger.error(f"❌ Daily alert job failed: {e}")

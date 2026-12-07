@@ -442,14 +442,15 @@ def should_suppress_push_alert(
     skill_pct = match.get("skill_pct", 0)
     has_follow_override = bool(job_cid and job_cid in follows and skill_pct >= 75)
 
-    # 1. YOE Gate (for junior/fresher users <= 1 YOE)
+    # 1. YOE Gate (universal gap >= 3 when both user_yoe and min_yoe are known;
+    #    unknown min_yoe senior-title fallback stays scoped to <= 1 YOE freshers)
     user_yoe = _parse_user_yoe(user.get("experience_level"))
-    if user_yoe is not None and user_yoe <= 1:
+    if user_yoe is not None:
         min_yoe = job.get("min_yoe")
         if min_yoe is not None:
             if (min_yoe - user_yoe) >= 3 and not has_follow_override:
                 return f"yoe_gap({min_yoe}>={user_yoe}+3)"
-        else:
+        elif user_yoe <= 1:
             # Title seniority check ONLY when min_yoe is unknown (None)
             if _SENIOR_LEADING_RE.match(title_raw):
                 if not any(exc in title_lower for exc in _SENIOR_ALLOWLIST) and not has_follow_override:

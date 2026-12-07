@@ -58,26 +58,40 @@ async def daily_feed_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     feed_limit = 8 if plan in ("pro", "proplus", "premium", "trial") else 5
 
     from datetime import datetime, timedelta, timezone
-    # Fetch jobs + freshness count in parallel
-    jobs, new_jobs = await asyncio.gather(
-        get_personalized_manual_jobs(
+    from config import settings
+    from db.company_prefs import get_user_company_prefs
+    from utils.visibility import is_job_visible_to_user
+
+    use_gates = getattr(settings, "DIGEST_QUALITY_GATES", False)
+    u_mutes, u_follows = await get_user_company_prefs(user_id, is_pro=(plan in ("pro", "trial", "proplus", "premium")))
+
+    if use_gates:
+        from db.manual_jobs import get_digest_candidates
+        from services.scheduler import _compute_matched_new_24h
+        res = await get_digest_candidates(
             user_dict,
             seen_job_ids=seen_jobs,
-            limit=feed_limit,
             exclude_sent_within_days=3,
-            max_age_days=10,
+            user_follows=u_follows,
             bot_id=bot_id,
-        ),
-        count_new_jobs_since(datetime.now(timezone.utc) - timedelta(hours=24)),
-    )
-
-    if jobs:
-        from db.company_prefs import get_user_company_prefs
-        from utils.visibility import is_job_visible_to_user
-        u_mutes, u_follows = await get_user_company_prefs(user_id, is_pro=(plan in ("pro", "trial", "proplus", "premium")))
-        jobs = [j for j in jobs if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="browse")]
+        )
+        jobs = [j for j in res["jobs"] if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="digest")][:feed_limit]
+        new_jobs = _compute_matched_new_24h(jobs, datetime.now(timezone.utc))
+    else:
+        # Fetch jobs + freshness count in parallel (legacy)
+        jobs, new_jobs = await asyncio.gather(
+            get_personalized_manual_jobs(
+                user_dict,
+                seen_job_ids=seen_jobs,
+                limit=feed_limit,
+                exclude_sent_within_days=3,
+                max_age_days=10,
+                bot_id=bot_id,
+            ),
+            count_new_jobs_since(datetime.now(timezone.utc) - timedelta(hours=24)),
+        )
         if jobs:
-            await log_jobs_sent(user_id, [j["id"] for j in jobs], bot_id=bot_id)
+            jobs = [j for j in jobs if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="browse")]
 
     # Build optional skill tip (Phase 4) — compute from last 20 matched jobs
     skill_tip = None
@@ -105,7 +119,14 @@ async def daily_feed_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if not jobs:
         msg = messages.no_jobs_found()
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back to Menu", callback_data="back_menu")]])
+        if use_gates:
+            from db.users import consume_zero_digest_hint
+            if await consume_zero_digest_hint(user_id, bot_id):
+                msg += "\n\n💡 _Few matches this week\\. Widen your skills in My Profile or browse all jobs\\._"
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔍 Browse Jobs", callback_data="menu_jobs")],
+            [InlineKeyboardButton("🔙 Back to Menu", callback_data="back_menu")],
+        ])
     else:
         pro_delivered = 0
         if plan == "free":
@@ -118,6 +139,9 @@ async def daily_feed_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.callback_query.edit_message_text(msg, reply_markup=kb, parse_mode="MarkdownV2", disable_web_page_preview=True)
     else:
         await update.message.reply_text(msg, reply_markup=kb, parse_mode="MarkdownV2", disable_web_page_preview=True)
+
+    if jobs:
+        await log_jobs_sent(user_id, [j["id"] for j in jobs], bot_id=bot_id, source="feed")
 
 
 async def view_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

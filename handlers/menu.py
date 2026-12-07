@@ -35,9 +35,15 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     plan = get_effective_plan(user) if user else "free"
     upgrade_price = await _get_upgrade_price() if plan not in ("pro", "proplus", "premium") else None
+    text = messages.main_menu(user, bot_name=bot_name)
+    from config import settings
+    if getattr(settings, "DIGEST_QUALITY_GATES", False):
+        from db.users import consume_zero_digest_hint
+        if await consume_zero_digest_hint(update.effective_user.id, bot_id):
+            text += "\n\n💡 _Few matches this week\\. Widen your skills or browse all jobs\\._"
 
     await update.message.reply_text(
-        messages.main_menu(user, bot_name=bot_name),
+        text,
         reply_markup=keyboards.main_menu_keyboard(plan, upgrade_price=upgrade_price),
         parse_mode="MarkdownV2",
     )
@@ -61,9 +67,15 @@ async def back_to_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     plan = get_effective_plan(user) if user else "free"
     upgrade_price = await _get_upgrade_price() if plan not in ("pro", "proplus", "premium") else None
+    text = messages.main_menu(user, bot_name=bot_name)
+    from config import settings
+    if getattr(settings, "DIGEST_QUALITY_GATES", False):
+        from db.users import consume_zero_digest_hint
+        if await consume_zero_digest_hint(update.effective_user.id, bot_id):
+            text += "\n\n💡 _Few matches this week\\. Widen your skills or browse all jobs\\._"
 
     await query.edit_message_text(
-        messages.main_menu(user, bot_name=bot_name),
+        text,
         reply_markup=keyboards.main_menu_keyboard(plan, upgrade_price=upgrade_price),
         parse_mode="MarkdownV2",
     )

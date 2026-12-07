@@ -193,6 +193,48 @@ def classify_job(title: str, locations: list[str] | str | None, department: str 
     return "unclassified"
 
 
+def matches_user_location_pref(user_loc_pref: str | None, job: dict) -> bool:
+    """
+    Evaluate whether a job matches the user's location / work-mode preference for Daily Digest:
+      - 'remote'             -> requires unrestricted remote (drops India-only onsite & region-locked Remote US)
+      - 'onsite'             -> requires non-remote & non-foreign
+      - 'hybrid'             -> requires hybrid / India non-remote & non-foreign
+      - 'india'              -> requires India-compatible location (drops explicit foreign & non-India remote)
+      - 'both' / 'all' / ''  -> allows India or unrestricted global/ambiguous remote; drops explicit 'foreign'
+    Always blocks 'foreign' / region-locked remote postings (e.g. 'Japan, Singapore', 'Remote, US').
+    """
+    loc = (job.get("location") or "").strip()
+    title = job.get("title") or ""
+    wp = (job.get("workplace_type") or "").strip().lower()
+
+    bucket = classify_job(title, loc)
+    if bucket == "foreign":
+        return False
+
+    pref = (user_loc_pref or "all").strip().lower()
+    is_remote_job = (
+        bucket in ("remote_global", "remote_ambiguous")
+        or wp == "remote"
+        or is_location_global_remote(loc)
+        or is_location_ambiguous_remote(loc)
+    )
+
+    if pref == "remote":
+        return is_remote_job
+    if pref == "onsite":
+        return wp != "remote" and bucket not in ("remote_global", "remote_ambiguous")
+    if pref == "hybrid":
+        return ("hybrid" in wp) or ("hybrid" in loc.lower()) or (
+            bucket in ("india_tech", "india_non_tech", "unclassified") and wp != "remote"
+        )
+    if pref == "india":
+        return bucket in ("india_tech", "india_non_tech") or is_location_india(loc) or (
+            bucket == "unclassified" and wp != "remote"
+        )
+    # 'both', 'all', or unset -> India or unrestricted Remote
+    return True
+
+
 def extract_locations_from_raw_job(raw_job: dict, provider: str) -> list[str]:
     """Extracts all location strings from a raw job dictionary across Greenhouse, Lever, and Ashby."""
     provider = provider.upper()
