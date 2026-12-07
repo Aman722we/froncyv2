@@ -1,7 +1,7 @@
 """
 CRUD operations for manually curated jobs.
 """
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import time
 from loguru import logger
 from db.connection import get_pool
@@ -313,7 +313,7 @@ async def get_personalized_manual_jobs(
     if not all_jobs:
         return []
         
-    from datetime import datetime, timezone
+    from datetime import date, datetime, timedelta, timezone
     now = datetime.now(timezone.utc)
     
     # 1. Age Filter (10-Day Expiry)
@@ -472,6 +472,116 @@ async def log_jobs_sent(
             VALUES ($1, $2, $3, $4)
         """
         await conn.executemany(query, [(telegram_id, jid, bot_id, source) for jid in job_ids])
+
+
+IST = timezone(timedelta(hours=5, minutes=30))
+DAILY_FEED_RESET_HOUR_IST = 9
+
+
+def get_daily_edition_window(now_utc: datetime | None = None) -> tuple[date, datetime, datetime]:
+    """Return (edition_date, window_start_utc, next_reset_utc) for the fixed 9 AM -> 9 AM IST feed window."""
+    ref = now_utc or datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    now_ist = ref.astimezone(IST)
+    shifted_ist = now_ist - timedelta(hours=DAILY_FEED_RESET_HOUR_IST)
+    edition_date = shifted_ist.date()
+    start_ist = datetime(
+        edition_date.year, edition_date.month, edition_date.day,
+        DAILY_FEED_RESET_HOUR_IST, 0, 0, tzinfo=IST,
+    )
+    next_ist = start_ist + timedelta(days=1)
+    return edition_date, start_ist.astimezone(timezone.utc), next_ist.astimezone(timezone.utc)
+
+
+async def get_daily_feed_snapshot(
+    telegram_id: int,
+    bot_id: int = 1,
+    now_utc: datetime | None = None,
+) -> list[dict] | None:
+    """Fetch today's fixed Daily Feed jobs in exact saved order, filtering out closed jobs.
+
+    Returns None if no snapshot exists yet for the current 9 AM -> 9 AM IST edition window,
+    or if every job in the saved snapshot was subsequently deactivated so fresh matches can be picked.
+    """
+    if not telegram_id:
+        return None
+    edition_date, _, _ = get_daily_edition_window(now_utc)
+    try:
+        pool = get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT job_ids FROM daily_feed_snapshots
+                WHERE telegram_id = $1 AND bot_id = $2 AND edition_date = $3
+                """,
+                telegram_id,
+                bot_id,
+                edition_date,
+            )
+            if not row:
+                return None
+            saved_ids = [int(jid) for jid in (row.get("job_ids") or []) if jid is not None]
+            if not saved_ids:
+                return None
+
+            job_rows = await conn.fetch(
+                """
+                SELECT m.*, COALESCE(c.is_aggregator, FALSE) AS is_aggregator
+                FROM manual_jobs m
+                LEFT JOIN companies c ON m.company_id = c.id
+                WHERE m.id = ANY($1::int[])
+                  AND m.is_active = TRUE
+                """,
+                saved_ids,
+            )
+    except Exception as e:
+        logger.warning(f"Failed to read daily_feed_snapshot for user={telegram_id}: {e}")
+        return None
+
+    by_id: dict[int, dict] = {}
+    for jr in job_rows:
+        d = dict(jr)
+        d["is_manual"] = True
+        by_id[d["id"]] = d
+
+    ordered = [by_id[jid] for jid in saved_ids if jid in by_id]
+    return ordered if ordered else None
+
+
+async def save_daily_feed_snapshot(
+    telegram_id: int,
+    job_ids: list[int],
+    bot_id: int = 1,
+    now_utc: datetime | None = None,
+    overwrite: bool = False,
+) -> None:
+    """Persist today's Daily Feed job IDs for the current 9 AM -> 9 AM IST edition window."""
+    clean_ids = [int(jid) for jid in (job_ids or []) if jid is not None]
+    if not telegram_id or not clean_ids:
+        return
+    edition_date, _, _ = get_daily_edition_window(now_utc)
+    conflict_action = (
+        "DO UPDATE SET job_ids = EXCLUDED.job_ids, created_at = NOW()"
+        if overwrite else
+        "DO NOTHING"
+    )
+    try:
+        pool = get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                f"""
+                INSERT INTO daily_feed_snapshots (telegram_id, bot_id, edition_date, job_ids)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (telegram_id, bot_id, edition_date) {conflict_action}
+                """,
+                telegram_id,
+                bot_id,
+                edition_date,
+                clean_ids,
+            )
+    except Exception as e:
+        logger.warning(f"Failed to save daily_feed_snapshot for user={telegram_id}: {e}")
 
 
 
