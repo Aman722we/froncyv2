@@ -302,7 +302,8 @@ async def get_personalized_manual_jobs(
     effective_bot_id = user.get("bot_id") or bot_id
 
     import asyncio
-    tasks = [get_manual_jobs(limit=100, offset=0)]
+    pool_limit = min(1000, max(600, limit * 3))
+    tasks = [get_manual_jobs(limit=pool_limit, offset=0)]
     
     if exclude_sent_within_days is not None:
         tasks.append(get_recently_sent_jobs(user.get("telegram_id"), days=exclude_sent_within_days, bot_id=effective_bot_id))
@@ -384,8 +385,10 @@ async def get_personalized_manual_jobs(
 
 
 
-async def count_manual_jobs() -> int:
-    """Return total count of active manual jobs (for pagination). Cached in-memory for 60s."""
+async def count_manual_jobs(max_age_days: int | None = None) -> int:
+    """Return count of active manual jobs within retention window (for pagination/footer). Cached 60s."""
+    from config import settings
+    age_limit = int(settings.JOB_RETENTION_DAYS if max_age_days is None else max_age_days)
     global _active_count_cache
     now = time.monotonic()
     if _active_count_cache and (now - _active_count_cache[0] < _JOBS_CACHE_TTL):
@@ -393,7 +396,15 @@ async def count_manual_jobs() -> int:
 
     pool = get_pool()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT COUNT(*) AS cnt FROM manual_jobs WHERE is_active = TRUE")
+        row = await conn.fetchrow(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM manual_jobs
+            WHERE is_active = TRUE
+              AND (posted_at IS NULL OR posted_at >= NOW() - make_interval(days => $1::int))
+            """,
+            age_limit,
+        )
         cnt = row["cnt"] if row else 0
         _active_count_cache = (now, cnt)
         return cnt
@@ -597,9 +608,9 @@ async def cleanup_old_manual_jobs(days: int = None) -> int:
             """
             UPDATE manual_jobs 
             SET is_active = FALSE 
-            WHERE is_active = TRUE AND posted_at < NOW() - INTERVAL '1 day' * $1
+            WHERE is_active = TRUE AND posted_at < NOW() - make_interval(days => $1::int)
             """,
-            days
+            int(days)
         )
         # Invalidate cache so newly deactivated jobs are excluded immediately
         invalidate_jobs_cache()

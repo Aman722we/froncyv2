@@ -248,8 +248,13 @@ async def view_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     f_stream = filters.get("stream", "mine")
     ignore_role = True if f_stream == "all" else False
     
+    from db.company_prefs import get_user_company_prefs
+    from utils.visibility import is_job_visible_to_user
+    from utils.geo_classifier import matches_user_location_pref
+    from config import settings
+
     if plan == "free":
-        # Free users: latest 10 active jobs from database (up to 2 pages of 5)
+        # Free users: latest 10 active visible & location-compatible jobs (up to 2 pages of 5)
         if page > 2:
             # Block pagination beyond page 2 (10 jobs) for free users
             msg = (
@@ -266,15 +271,33 @@ async def view_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             else:
                 await update.message.reply_text(msg, reply_markup=kb, parse_mode="MarkdownV2")
             return
-        all_jobs = await get_manual_jobs(limit=10, offset=0)
-        from db.company_prefs import get_user_company_prefs
-        from utils.visibility import is_job_visible_to_user
-        u_mutes, u_follows = await get_user_company_prefs(user_id, is_pro=False)
-        all_jobs = [j for j in all_jobs if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="browse")]
-        filtered_jobs = all_jobs
+        raw_jobs, (u_mutes, u_follows) = await asyncio.gather(
+            get_manual_jobs(limit=50, offset=0),
+            get_user_company_prefs(user_id, is_pro=False),
+        )
+        filtered_jobs = [
+            j for j in raw_jobs
+            if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="browse")
+            and matches_user_location_pref(user_dict.get("location_pref"), j)
+        ][:10]
     else:
-        # Pro / Trial: personalized, browse all (high limit)
-        all_jobs = await get_personalized_manual_jobs(user_dict, limit=200, ignore_role_filter=ignore_role, bot_id=bot_id)
+        # Pro / Trial: personalized, browse across full fresh pool (up to retention window)
+        retention_days = int(getattr(settings, "JOB_RETENTION_DAYS", 14))
+        (u_mutes, u_follows), candidate_jobs = await asyncio.gather(
+            get_user_company_prefs(user_id, is_pro=True),
+            get_personalized_manual_jobs(
+                user_dict,
+                limit=200,
+                max_age_days=retention_days,
+                ignore_role_filter=ignore_role,
+                bot_id=bot_id,
+            ),
+        )
+        all_jobs = [
+            j for j in candidate_jobs
+            if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="browse")
+            and matches_user_location_pref(user_dict.get("location_pref"), j)
+        ]
         # Apply filters for Pro/Trial
         filtered_jobs = []
         f_exp = filters.get("exp", "any")
