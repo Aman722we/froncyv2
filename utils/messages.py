@@ -105,9 +105,9 @@ def onboarding_preview_message(
     **kwargs,
 ) -> str:
     """Message 1 of post-onboarding completion: profile saved + up to 3 spaced career-page matches."""
-    from utils.helpers import format_job_freshness
+    from utils.helpers import format_job_freshness, format_tracked_companies_count
 
-    count_str = f"{tracked_count}" if tracked_count else "curated"
+    count_str = format_tracked_companies_count(tracked_count)
     parts = ["🎉 *Profile setup complete\\!*"]
 
     if jobs:
@@ -169,9 +169,9 @@ def onboarding_plan_status_message(
     bot_name: str = "Froncy",
 ) -> str:
     """Message 2 of post-onboarding completion: active plan status and Pro alert summary."""
-    from utils.helpers import is_paid_plan
+    from utils.helpers import is_paid_plan, format_tracked_companies_count
 
-    count_str = f"{tracked_count}" if tracked_count else "curated"
+    count_str = format_tracked_companies_count(tracked_count)
 
     if is_paid_plan(plan):
         return (

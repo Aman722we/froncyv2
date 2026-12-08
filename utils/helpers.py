@@ -14,6 +14,16 @@ def is_paid_plan(plan: str | None) -> bool:
     return (plan or "free") in PAID_PLANS
 
 
+def format_tracked_companies_count(tracked_count: int | str | None = None) -> str:
+    """Display at least '500+' for tracked company counts across all bots."""
+    if isinstance(tracked_count, int):
+        return str(tracked_count) if tracked_count >= 500 else "500+"
+    if isinstance(tracked_count, str) and tracked_count.strip().isdigit():
+        val = int(tracked_count.strip())
+        return str(val) if val >= 500 else "500+"
+    return "500+"
+
+
 def get_effective_plan(user: dict) -> str:
     """Returns effective plan considering trial and subscription expiry."""
     if not user:

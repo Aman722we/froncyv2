@@ -56,6 +56,10 @@ FOREIGN_TERMS = [
     "toronto", "vancouver", "sydney", "melbourne", "paris", "madrid", "barcelona",
     "boston", "austin", "chicago", "los angeles", "denver", "atlanta",
     "california", "texas", "washington", "massachusetts", "colorado",
+    "indiana", "indianapolis", "illinois", "georgia", "michigan", "ohio", "wisconsin",
+    "minnesota", "arizona", "nevada", "florida", "missouri", "connecticut",
+    "new jersey", "new mexico", "detroit", "phoenix", "dallas", "kansas city",
+    "north carolina", "virginia", "pennsylvania", "maryland", "oregon", "utah", "tennessee",
 ]
 RE_FOREIGN_TERMS = re.compile(r'\b(' + '|'.join(re.escape(t) for t in FOREIGN_TERMS) + r')\b', re.IGNORECASE)
 
@@ -105,8 +109,9 @@ def is_location_india(loc_str: str) -> bool:
         return False
     if RE_INDIA_CITIES.search(loc_str):
         return True
-    # Check standalone uppercase country codes (e.g. "Bengaluru, IN")
-    if RE_INDIA_CODE.search(loc_str):
+    # Check standalone uppercase country codes (e.g. "Bengaluru, IN"),
+    # but do not confuse US state code "IN" (Indiana) in foreign strings like "Indianapolis, IN".
+    if RE_INDIA_CODE.search(loc_str) and not is_location_foreign(loc_str):
         return True
     return False
 
