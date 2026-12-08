@@ -14,13 +14,17 @@ _JOBS_CACHE_TTL = 60.0  # seconds
 _active_jobs_cache: dict[tuple, tuple[float, list[dict]]] = {}
 _active_count_cache: tuple[float, int] | None = None
 _preview_jobs_cache: tuple[float, list[dict]] | None = None
+_browse_user_cache: dict[tuple, tuple[float, list[dict]]] = {}
+_jobs_cache_version: int = 0
 
 def invalidate_jobs_cache():
     """Clear in-memory cache when jobs are added, deactivated, or cleaned up."""
-    global _active_jobs_cache, _active_count_cache, _preview_jobs_cache
+    global _active_jobs_cache, _active_count_cache, _preview_jobs_cache, _browse_user_cache, _jobs_cache_version
     _active_jobs_cache.clear()
     _active_count_cache = None
     _preview_jobs_cache = None
+    _browse_user_cache.clear()
+    _jobs_cache_version += 1
 
 
 async def add_manual_job(data: dict) -> int:
@@ -392,7 +396,7 @@ def _compute_browse_fit_label(
     match: dict,
     ignore_role_filter: bool = False,
 ) -> str | None:
-    """Return a concise low-fit label ('Different stream' or 'Stretch') for Browse UI, or None."""
+    """Return a concise fit label ('Different stream', 'Stretch', or 'Partial fit') for Browse UI, or None."""
     role_pct = int(match.get("role_pct", 0) or 0)
     score = int(match.get("score", 0) or 0)
     min_yoe = int(job.get("min_yoe") or job.get("experience_required") or 0)
@@ -400,9 +404,20 @@ def _compute_browse_fit_label(
     if not ignore_role_filter and user_stream != "other" and role_pct < 40:
         return "Different stream"
 
-    if (min_yoe - user_yoe >= 2) or score < 45:
+    if min_yoe - user_yoe >= 2:
         return "Stretch"
+
+    if score < 45:
+        return "Partial fit"
+
     return None
+
+
+def _is_mts_technical_title(title: str) -> bool:
+    """Detect Member of Technical Staff / MTS variants that dev_title_allowlist omits."""
+    import re
+    t = (title or "").lower()
+    return bool(re.search(r"\b(member of technical staff|mts|smts|pmts|lmts|principal member)\b", t))
 
 
 def _select_browse_candidates_sync(
@@ -413,12 +428,16 @@ def _select_browse_candidates_sync(
     now_utc: datetime,
     max_age_days: int = 14,
     ignore_role_filter: bool = False,
+    include_different_stream: bool = False,
+    max_different_stream_tail: int = 25,
 ) -> list[dict]:
     """
     Pure CPU soft-ranking pipeline for Browse (/jobs) behind BROWSE_SOFT_RANKING.
-    Hard-blocks only: age > retention, visibility/mutes, foreign geo, and hard domain/non-tech vetoes (role_pct == 0).
-    Soft-ranks everything else by (match_score, role_pct, is_followed, posted_at) and labels low fits.
+    Hard-blocks only: age > retention, visibility/mutes, foreign geo, and hard domain/non-tech vetoes.
+    Orders true stream matches (role_pct >= 65) ahead of neutral-only overlap (role_pct == 40)
+    and Different stream (< 40), keeping different-stream hidden unless requested via All Streams.
     """
+    from utils.constants import _ROLE_RULES, STREAM_TAXONOMY, compile_token_pattern
     from utils.geo_classifier import matches_user_location_pref
     from utils.messages import compute_manual_job_match
     from utils.visibility import is_job_visible_to_user
@@ -430,7 +449,8 @@ def _select_browse_candidates_sync(
     user_role_info = resolve_user_stream(user.get("role_pref") or "other", user.get("skills") or [])
     user_stream = user_role_info["stream"]
     loc_pref = user.get("location_pref")
-    kept: list[dict] = []
+    kept_primary: list[dict] = []
+    kept_diff_stream: list[dict] = []
 
     for job in all_jobs:
         posted = job.get("posted_at")
@@ -450,8 +470,38 @@ def _select_browse_candidates_sync(
         role_pct = int(match.get("role_pct", 0) or 0)
         score = int(match.get("score", 0) or 0)
 
-        # Keep hard vetoes hard: non-engineering titles, QA vs Dev, Data Eng vs ML, opposing domains
+        # Keep hard vetoes hard: non-engineering titles, QA vs Dev, Data Eng vs ML, opposing domains.
+        # Rescues Member of Technical Staff / MTS titles using stream skill overlap (without touching Digest rules).
         if not ignore_role_filter and user_stream != "other" and role_pct == 0:
+            title_raw = job.get("title") or ""
+            is_mts = _is_mts_technical_title(title_raw)
+            is_blocked = any(compile_token_pattern(b).search(title_raw) for b in _ROLE_RULES["engineering_word_blocklist"])
+            is_qa_title = any(compile_token_pattern(t).search(title_raw) for t in STREAM_TAXONOMY["qa"]["titles"])
+            if is_mts and not is_blocked and not (is_qa_title and user_stream != "qa"):
+                job_skills_l = [str(s).lower().strip() for s in (job.get("skills") or []) if s]
+                job_desc_l = (job.get("description") or "").lower()
+                core_hits = sum(
+                    1 for cs in STREAM_TAXONOMY.get(user_stream, {}).get("core_skills", [])
+                    if any(compile_token_pattern(cs).search(s) for s in job_skills_l) or (job_desc_l and compile_token_pattern(cs).search(job_desc_l))
+                )
+                if core_hits >= 2:
+                    role_pct = 85
+                elif core_hits == 1:
+                    role_pct = 70
+                elif any(
+                    compile_token_pattern(ns).search(s)
+                    for ns in STREAM_TAXONOMY.get(user_stream, {}).get("neutral_skills", [])
+                    for s in job_skills_l
+                ):
+                    role_pct = 40
+                else:
+                    role_pct = 20
+                match = {**match, "role_pct": role_pct}
+            else:
+                continue
+
+        is_diff_stream = (not ignore_role_filter and user_stream != "other" and role_pct < 40)
+        if is_diff_stream and not include_different_stream:
             continue
 
         jc = dict(job)
@@ -459,6 +509,10 @@ def _select_browse_candidates_sync(
         jc["_role_pct"] = role_pct
         min_yoe_val = int(jc.get("min_yoe") or jc.get("experience_required") or 0)
         jc["_realistic_yoe"] = 1 if (min_yoe_val - user_yoe < 3) else 0
+        # Core/title stream fit (role_pct >= 65) beats neutral-only overlap (40), which beats < 40;
+        # avoid letting <40% Partial-fit/zero-skill noise jump ahead of real 45% stream matches.
+        jc["_non_noise_score"] = 1 if score >= 40 else 0
+        jc["_stream_tier"] = 2 if role_pct >= 65 else (1 if role_pct >= 40 else 0)
         jc["_is_followed"] = bool(jc.get("company_id") and jc.get("company_id") in user_follows)
         jc["_browse_label"] = _compute_browse_fit_label(
             user_stream=user_stream,
@@ -467,24 +521,28 @@ def _select_browse_candidates_sync(
             match=match,
             ignore_role_filter=ignore_role_filter,
         )
-        kept.append(jc)
+        if is_diff_stream:
+            kept_diff_stream.append(jc)
+        else:
+            kept_primary.append(jc)
 
-    kept.sort(
-        key=lambda j: (
-            # 1. Direct company career pages (or followed aggregators) rank ahead of unfollowed aggregators
+    def _sort_key(j: dict) -> tuple:
+        return (
             1 if (not j.get("is_aggregator") or j.get("_is_followed")) else 0,
-            # 2. Stream-aligned roles (match / Stretch) rank ahead of Different stream (role_pct < 40)
-            1 if j.get("_role_pct", 0) >= 40 else 0,
-            # 3. Realistic YOE roles (gap < 3) rank ahead of high-YOE senior stretch roles
+            j.get("_stream_tier", 0),
+            j.get("_non_noise_score", 0),
             j.get("_realistic_yoe", 1),
             j.get("_match_score", 0),
             j.get("_role_pct", 0),
             1 if j.get("_is_followed") else 0,
             j.get("posted_at") or now_utc,
-        ),
-        reverse=True,
-    )
-    return kept
+        )
+
+    kept_primary.sort(key=_sort_key, reverse=True)
+    if include_different_stream and kept_diff_stream:
+        kept_diff_stream.sort(key=_sort_key, reverse=True)
+        return kept_primary + kept_diff_stream[:max_different_stream_tail]
+    return kept_primary
 
 
 async def get_browse_candidates(
@@ -492,26 +550,59 @@ async def get_browse_candidates(
     max_age_days: int = 14,
     pool_limit: int = 600,
     ignore_role_filter: bool = False,
+    include_different_stream: bool = False,
+    filter_key: str = "",
     user_mutes: set[int] | None = None,
     user_follows: set[int] | None = None,
     now_utc: datetime | None = None,
 ) -> list[dict]:
-    """Fetch fresh active pool and run off-loop soft-ranked Browse candidate selection."""
+    """Fetch fresh active pool and run off-loop soft-ranked Browse candidate selection with 60s per-user cache."""
     import asyncio
+
+    mutes_set = set(user_mutes) if user_mutes else set()
+    follows_set = set(user_follows) if user_follows else set()
+    skills_key = tuple(sorted(str(s).lower().strip() for s in (user.get("skills") or []) if s))
+    cache_key = (
+        user.get("telegram_id"),
+        user.get("bot_id", 1),
+        (user.get("role_pref") or "fullstack").lower(),
+        str(user.get("experience_level") or "0"),
+        (user.get("location_pref") or "all").lower(),
+        skills_key,
+        bool(ignore_role_filter),
+        bool(include_different_stream),
+        str(filter_key or ""),
+        frozenset(mutes_set),
+        frozenset(follows_set),
+        int(max_age_days),
+        int(pool_limit),
+        _jobs_cache_version,
+    )
+    now_mono = time.monotonic()
+    if cache_key in _browse_user_cache:
+        ts, cached_list = _browse_user_cache[cache_key]
+        if now_mono - ts < _JOBS_CACHE_TTL:
+            return [dict(j) for j in cached_list]
+
     all_jobs = await get_manual_jobs(limit=pool_limit, offset=0)
     if not all_jobs:
         return []
     ref_now = now_utc or datetime.now(timezone.utc)
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
         _select_browse_candidates_sync,
         user,
         all_jobs,
-        set(user_mutes) if user_mutes else set(),
-        set(user_follows) if user_follows else set(),
+        mutes_set,
+        follows_set,
         ref_now,
         int(max_age_days),
         ignore_role_filter,
+        include_different_stream,
     )
+    if len(_browse_user_cache) >= 500:
+        _browse_user_cache.clear()
+    _browse_user_cache[cache_key] = (now_mono, result)
+    return [dict(j) for j in result]
 
 
 async def count_manual_jobs(max_age_days: int | None = None) -> int:

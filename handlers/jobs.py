@@ -253,8 +253,12 @@ async def view_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     from utils.geo_classifier import matches_user_location_pref
     from config import settings
 
-    use_browse_soft = getattr(settings, "BROWSE_SOFT_RANKING", False)
+    raw_flag = bool(getattr(settings, "BROWSE_SOFT_RANKING", False))
+    test_users_raw = str(getattr(settings, "BROWSE_SOFT_RANKING_TEST_USERS", "") or "")
+    test_user_ids = {int(x.strip()) for x in test_users_raw.split(",") if x.strip().isdigit()}
+    use_browse_soft = raw_flag or (user_id in test_user_ids)
     retention_days = int(getattr(settings, "JOB_RETENTION_DAYS", 14))
+    filter_sig = "|".join(f"{k}={filters.get(k, '')}" for k in ("stream", "exp", "loc", "time", "match"))
 
     if plan == "free":
         # Free users: latest/top 10 active visible & location-compatible jobs (up to 2 pages of 5)
@@ -282,6 +286,8 @@ async def view_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 max_age_days=retention_days,
                 pool_limit=600,
                 ignore_role_filter=ignore_role,
+                include_different_stream=False,
+                filter_key=filter_sig,
                 user_mutes=u_mutes,
                 user_follows=u_follows,
             )
@@ -307,6 +313,8 @@ async def view_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 max_age_days=retention_days,
                 pool_limit=600,
                 ignore_role_filter=ignore_role,
+                include_different_stream=ignore_role,
+                filter_key=filter_sig,
                 user_mutes=u_mutes,
                 user_follows=u_follows,
             )
@@ -386,6 +394,8 @@ async def view_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.warning(f"Could not fetch applied jobs for badge: {e}")
         
     total_filtered = len(filtered_jobs)
+    if use_browse_soft and plan != "free":
+        total_active_jobs = total_filtered
     page_jobs = filtered_jobs[offset:offset+display_count]
 
     force_new = context.user_data.pop("force_new_message", False)

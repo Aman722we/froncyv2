@@ -50,6 +50,7 @@ class Settings(BaseSettings):
 
     # Browse (/jobs) soft-ranking rollout flag (Step 1: isolated to Browse only)
     BROWSE_SOFT_RANKING: bool = False
+    BROWSE_SOFT_RANKING_TEST_USERS: str = ""  # Optional comma-separated telegram_ids for phone QA before global rollout
 
     # Development Overrides
     DEV_TELEGRAM_BOT_TOKEN: str = ""
