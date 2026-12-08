@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     DIGEST_MIN_SCORE: int = 45             # Min match score for Digest (admits Gate-3-capped +2 YOE stretch roles, blocks <45 noise)
     DIGEST_MAX_JOB_SHARE: float = 0.40     # Max share of a batch's digests an unfollowed job may fill
 
+    # Browse (/jobs) soft-ranking rollout flag (Step 1: isolated to Browse only)
+    BROWSE_SOFT_RANKING: bool = False
+
     # Development Overrides
     DEV_TELEGRAM_BOT_TOKEN: str = ""
     DEV_DATABASE_URL: str = ""

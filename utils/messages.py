@@ -805,6 +805,11 @@ def _render_job_line(i: int, job: dict, user: dict, plan: str, applied: bool = F
         line += "     ✅ *Applied*\n"
     elif viewed:
         line += "     👀 *Viewed*\n"
+    fit_label = job.get("_browse_label")
+    if fit_label == "Stretch":
+        line += "     🎯 _Stretch \\(above current YOE or partial skill match\\)_\n"
+    elif fit_label == "Different stream":
+        line += "     🔀 _Different stream \\(adjacent tech role\\)_\n"
         
     job_type = job.get("job_type", "full-time") or "full-time"
     duration = job.get("duration")

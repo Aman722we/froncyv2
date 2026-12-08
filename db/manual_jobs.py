@@ -385,6 +385,135 @@ async def get_personalized_manual_jobs(
 
 
 
+def _compute_browse_fit_label(
+    user_stream: str,
+    user_yoe: int,
+    job: dict,
+    match: dict,
+    ignore_role_filter: bool = False,
+) -> str | None:
+    """Return a concise low-fit label ('Different stream' or 'Stretch') for Browse UI, or None."""
+    role_pct = int(match.get("role_pct", 0) or 0)
+    score = int(match.get("score", 0) or 0)
+    min_yoe = int(job.get("min_yoe") or job.get("experience_required") or 0)
+
+    if not ignore_role_filter and user_stream != "other" and role_pct < 40:
+        return "Different stream"
+
+    if (min_yoe - user_yoe >= 2) or score < 45:
+        return "Stretch"
+    return None
+
+
+def _select_browse_candidates_sync(
+    user: dict,
+    all_jobs: list[dict],
+    user_mutes: set[int],
+    user_follows: set[int],
+    now_utc: datetime,
+    max_age_days: int = 14,
+    ignore_role_filter: bool = False,
+) -> list[dict]:
+    """
+    Pure CPU soft-ranking pipeline for Browse (/jobs) behind BROWSE_SOFT_RANKING.
+    Hard-blocks only: age > retention, visibility/mutes, foreign geo, and hard domain/non-tech vetoes (role_pct == 0).
+    Soft-ranks everything else by (match_score, role_pct, is_followed, posted_at) and labels low fits.
+    """
+    from utils.geo_classifier import matches_user_location_pref
+    from utils.messages import compute_manual_job_match
+    from utils.visibility import is_job_visible_to_user
+
+    user_exp_raw = str(user.get("experience_level", "0")).strip()
+    u_map = {"0": 0, "1": 1, "2": 2, "2_plus": 3, "3_5": 4, "5_plus": 6, "5+": 6}
+    user_yoe = int(user_exp_raw) if user_exp_raw.isdigit() else u_map.get(user_exp_raw, 0)
+
+    user_role_info = resolve_user_stream(user.get("role_pref") or "other", user.get("skills") or [])
+    user_stream = user_role_info["stream"]
+    loc_pref = user.get("location_pref")
+    kept: list[dict] = []
+
+    for job in all_jobs:
+        posted = job.get("posted_at")
+        if posted is not None:
+            if posted.tzinfo is None:
+                posted = posted.replace(tzinfo=timezone.utc)
+            if (now_utc - posted).days > max_age_days:
+                continue
+
+        if not is_job_visible_to_user(user, job, user_mutes, user_follows, context="browse", now_utc=now_utc):
+            continue
+
+        if not matches_user_location_pref(loc_pref, job):
+            continue
+
+        match = compute_manual_job_match(user, job)
+        role_pct = int(match.get("role_pct", 0) or 0)
+        score = int(match.get("score", 0) or 0)
+
+        # Keep hard vetoes hard: non-engineering titles, QA vs Dev, Data Eng vs ML, opposing domains
+        if not ignore_role_filter and user_stream != "other" and role_pct == 0:
+            continue
+
+        jc = dict(job)
+        jc["_match_score"] = score
+        jc["_role_pct"] = role_pct
+        min_yoe_val = int(jc.get("min_yoe") or jc.get("experience_required") or 0)
+        jc["_realistic_yoe"] = 1 if (min_yoe_val - user_yoe < 3) else 0
+        jc["_is_followed"] = bool(jc.get("company_id") and jc.get("company_id") in user_follows)
+        jc["_browse_label"] = _compute_browse_fit_label(
+            user_stream=user_stream,
+            user_yoe=user_yoe,
+            job=jc,
+            match=match,
+            ignore_role_filter=ignore_role_filter,
+        )
+        kept.append(jc)
+
+    kept.sort(
+        key=lambda j: (
+            # 1. Direct company career pages (or followed aggregators) rank ahead of unfollowed aggregators
+            1 if (not j.get("is_aggregator") or j.get("_is_followed")) else 0,
+            # 2. Stream-aligned roles (match / Stretch) rank ahead of Different stream (role_pct < 40)
+            1 if j.get("_role_pct", 0) >= 40 else 0,
+            # 3. Realistic YOE roles (gap < 3) rank ahead of high-YOE senior stretch roles
+            j.get("_realistic_yoe", 1),
+            j.get("_match_score", 0),
+            j.get("_role_pct", 0),
+            1 if j.get("_is_followed") else 0,
+            j.get("posted_at") or now_utc,
+        ),
+        reverse=True,
+    )
+    return kept
+
+
+async def get_browse_candidates(
+    user: dict,
+    max_age_days: int = 14,
+    pool_limit: int = 600,
+    ignore_role_filter: bool = False,
+    user_mutes: set[int] | None = None,
+    user_follows: set[int] | None = None,
+    now_utc: datetime | None = None,
+) -> list[dict]:
+    """Fetch fresh active pool and run off-loop soft-ranked Browse candidate selection."""
+    import asyncio
+    all_jobs = await get_manual_jobs(limit=pool_limit, offset=0)
+    if not all_jobs:
+        return []
+    ref_now = now_utc or datetime.now(timezone.utc)
+    return await asyncio.to_thread(
+        _select_browse_candidates_sync,
+        user,
+        all_jobs,
+        set(user_mutes) if user_mutes else set(),
+        set(user_follows) if user_follows else set(),
+        ref_now,
+        int(max_age_days),
+        ignore_role_filter,
+    )
+
+
 async def count_manual_jobs(max_age_days: int | None = None) -> int:
     """Return count of active manual jobs within retention window (for pagination/footer). Cached 60s."""
     from config import settings
