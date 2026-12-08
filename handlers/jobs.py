@@ -171,9 +171,14 @@ async def daily_feed_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         ])
     else:
         pro_delivered = 0
+        pro_sent_map = {}
         if plan == "free":
-            from db.tracker import count_pro_delivered_jobs
-            pro_delivered = await count_pro_delivered_jobs([j["id"] for j in jobs])
+            from db.tracker import count_pro_delivered_jobs, get_pro_earliest_sent_map
+            jids = [j["id"] for j in jobs]
+            pro_delivered, pro_sent_map = await asyncio.gather(
+                count_pro_delivered_jobs(jids),
+                get_pro_earliest_sent_map(jids),
+            )
         msg = messages.format_daily_feed_message(
             jobs,
             plan,
@@ -184,6 +189,7 @@ async def daily_feed_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
             pro_delivered_count=pro_delivered,
             applied_job_ids=applied_job_ids,
             viewed_job_ids=set(seen_jobs or []),
+            pro_sent_map=pro_sent_map,
         )
         kb = keyboards.daily_feed_keyboard(jobs, plan)
 

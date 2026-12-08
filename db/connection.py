@@ -474,6 +474,7 @@ async def init_db() -> asyncpg.Pool:
                 );
                 CREATE INDEX IF NOT EXISTS idx_instant_alerts_sent_time ON instant_alerts_sent (sent_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_instant_alerts_sent_user ON instant_alerts_sent (telegram_id, sent_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_instant_alerts_sent_job_time ON instant_alerts_sent (job_id, sent_at);
 
                 CREATE TABLE IF NOT EXISTS hr_request_clicks (
                     id          SERIAL PRIMARY KEY,

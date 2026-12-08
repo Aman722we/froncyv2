@@ -7,6 +7,8 @@ import hashlib
 from datetime import datetime, timezone
 
 PAID_PLANS = ("pro", "proplus", "premium")
+# Trial users intentionally receive instant career-page alerts alongside paid Pro users.
+INSTANT_ALERT_ELIGIBLE_PLANS = ("pro", "trial", "proplus", "premium")
 
 
 def is_paid_plan(plan: str | None) -> bool:

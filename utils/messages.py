@@ -770,7 +770,15 @@ def format_job_list_message(
     return header + "".join(lines) + footer
 
 
-def _render_job_line(i: int, job: dict, user: dict, plan: str, applied: bool = False, viewed: bool = False) -> str:
+def _render_job_line(
+    i: int,
+    job: dict,
+    user: dict,
+    plan: str,
+    applied: bool = False,
+    viewed: bool = False,
+    timing_line: str | None = None,
+) -> str:
     """Helper to render a single job for list/feed views."""
     nums = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
     if i <= len(nums):
@@ -895,8 +903,81 @@ def _render_job_line(i: int, job: dict, user: dict, plan: str, applied: bool = F
                 line += "     🔴 *Low Match*  🔒\n"
                 line += "     \\[See what you're missing → Pro\\]\n"
 
+    if timing_line:
+        line += f"     {escape_md(timing_line)}\n"
+
     line += "\n"
     return line
+
+
+def format_digest_timing_line(
+    job: dict,
+    pro_sent_map: dict[int, object] | None = None,
+    now_utc=None,
+    min_hours_prior: float = 2.0,
+) -> tuple[str | None, str | None]:
+    """Build an honest timing line for Free digest cards from DB alert logs or datetime-precision first_seen_at.
+
+    Returns (text, kind) where kind is 'pro_alert', 'detected', or None.
+    Never emits sub-day detection hours for date-only precision boards or missing timestamps.
+    """
+    from datetime import datetime, timezone
+    from utils.helpers import DATETIME_PROVIDERS
+
+    if now_utc is None:
+        ref_now = datetime.now(timezone.utc)
+    elif getattr(now_utc, "tzinfo", None) is None:
+        ref_now = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = now_utc
+
+    def _to_utc(val):
+        if val is None:
+            return None
+        if isinstance(val, str):
+            try:
+                val = datetime.fromisoformat(val.replace("Z", "+00:00"))
+            except Exception:
+                return None
+        if getattr(val, "tzinfo", None) is None:
+            return val.replace(tzinfo=timezone.utc)
+        return val.astimezone(timezone.utc)
+
+    def _fmt_delta(hours_val: float) -> str:
+        hrs = int(hours_val)
+        if hrs < 24:
+            return f"{hrs}h"
+        days = max(1, hrs // 24)
+        return f"{days}d"
+
+    jid = job.get("id")
+    if pro_sent_map and jid in pro_sent_map:
+        earliest_utc = _to_utc(pro_sent_map.get(jid))
+        if earliest_utc is not None:
+            delta_h = (ref_now - earliest_utc).total_seconds() / 3600.0
+            if delta_h >= min_hours_prior:
+                return f"⚡ Pro members were alerted {_fmt_delta(delta_h)} earlier", "pro_alert"
+
+    prec = job.get("posted_at_precision")
+    if prec in ("date", "datetime"):
+        effective_precision = prec
+    elif (job.get("source_provider") or "").upper() in DATETIME_PROVIDERS:
+        effective_precision = "datetime"
+    else:
+        effective_precision = "date"
+
+    if effective_precision != "datetime":
+        return None, None
+
+    seen_utc = _to_utc(job.get("first_seen_at"))
+    if seen_utc is None:
+        return None, None
+
+    det_h = (ref_now - seen_utc).total_seconds() / 3600.0
+    if det_h >= min_hours_prior:
+        return f"🕒 Detected {_fmt_delta(det_h)} before this digest", "detected"
+
+    return None, None
 
 
 def format_daily_feed_message(
@@ -909,6 +990,8 @@ def format_daily_feed_message(
     pro_delivered_count: int = 0,
     applied_job_ids: set[int] | None = None,
     viewed_job_ids: set[int] | None = None,
+    pro_sent_map: dict[int, object] | None = None,
+    now_utc=None,
 ) -> str:
     """Format the 12-job curated daily alert feed.
 
@@ -959,17 +1042,37 @@ def format_daily_feed_message(
 
     lines = []
 
+    pro_alert_timing_count = 0
+    detected_timing_count = 0
+
+    def _timing_for(job_item: dict) -> str | None:
+        nonlocal pro_alert_timing_count, detected_timing_count
+        if plan != "free":
+            return None
+        t_text, t_kind = format_digest_timing_line(job_item, pro_sent_map=pro_sent_map, now_utc=now_utc)
+        if t_kind == "pro_alert":
+            pro_alert_timing_count += 1
+        elif t_kind == "detected":
+            detected_timing_count += 1
+        return t_text
+
     if top_picks:
         lines.append("🎯 *Top Picks*\n\n")
         for i, job in enumerate(top_picks, 1):
             jid = job.get("id")
-            lines.append(_render_job_line(i, job, user, plan, applied=(jid in applied_set), viewed=(jid in viewed_set)))
+            lines.append(_render_job_line(i, job, user, plan, applied=(jid in applied_set), viewed=(jid in viewed_set), timing_line=_timing_for(job)))
 
     if good_matches:
         lines.append("⚡ *Good Matches*\n\n")
         for i, job in enumerate(good_matches, len(top_picks) + 1):
             jid = job.get("id")
-            lines.append(_render_job_line(i, job, user, plan, applied=(jid in applied_set), viewed=(jid in viewed_set)))
+            lines.append(_render_job_line(i, job, user, plan, applied=(jid in applied_set), viewed=(jid in viewed_set), timing_line=_timing_for(job)))
+
+    if plan == "free" and jobs:
+        from loguru import logger
+        logger.info(
+            f"[FeedTiming] total={len(jobs)} pro_alert={pro_alert_timing_count} detected={detected_timing_count}"
+        )
 
     footer = "━━━━━━━━━━━━━━━━━━\n"
 
