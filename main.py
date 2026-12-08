@@ -394,7 +394,7 @@ async def razorpay_webhook(request: Request):
             customer_id = payment_info.get("customer_id")
             expires_at = datetime.now(timezone.utc) + relativedelta(months=1)
             await update_user_subscription(telegram_id, plan, expires_at, customer_id, sub_id, 'active', bot_id)
-            logger.info(f"Subscription charged/activated for user {telegram_id}")
+            logger.info(f"[Funnel] event=payment_completed user={telegram_id} bot={bot_id} plan={plan}")
             try:
                 from bot_registry import get_primary_app, get_app_for_bot_id
                 primary = get_app_for_bot_id(bot_id) or get_primary_app()
@@ -405,10 +405,10 @@ async def razorpay_webhook(request: Request):
                         text=(
                             f"🎉 <b>You're now on {guru_name} Pro!</b>\n\n"
                             f"Valid until: {expires_at.strftime('%B %d, %Y')}\n\n"
-                            "⚡ <b>Instant job alerts</b> (direct from company career pages)\n"
-                            "📬 <b>Daily feed with 8 curated jobs</b>\n"
-                            "🎯 <b>Full job match scores & AI Cover letters</b>\n"
-                            "📋 <b>Application tracking & reminders</b>\n\n"
+                            "⚡ <b>Early career-page alerts</b> (as openings are detected)\n"
+                            "📬 <b>Daily feed with up to 8 curated jobs</b>\n"
+                            "🎯 <b>Full job match scores &amp; skill-gap breakdown</b>\n"
+                            "📋 <b>Unlimited application tracking &amp; reminders</b>\n\n"
                             "Type /menu to explore your new features."
                         ),
                         parse_mode="HTML",

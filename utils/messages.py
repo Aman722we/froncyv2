@@ -169,9 +169,15 @@ def onboarding_plan_status_message(
     bot_name: str = "Froncy",
 ) -> str:
     """Message 2 of post-onboarding completion: active plan status and Pro alert summary."""
+    from config import settings
     from utils.helpers import is_paid_plan, format_tracked_companies_count
 
     count_str = format_tracked_companies_count(tracked_count)
+    portal_phrase = (
+        f"{escape_md(count_str)} company career portals we monitor"
+        if count_str != "curated"
+        else "company career portals we monitor"
+    )
 
     if is_paid_plan(plan):
         return (
@@ -197,6 +203,19 @@ def onboarding_plan_status_message(
         )
 
     price_val = (pricing or {}).get("current_price")
+    if getattr(settings, "UPGRADE_COPY_V2", True):
+        if price_val:
+            daily_val = round(float(price_val) / 30.0, 1)
+            price_phrase = escape_md(f"₹{int(price_val)}/month (~₹{daily_val}/day)")
+            billing_line = f"*{price_phrase}* — renews monthly · Cancel anytime in Settings\\."
+        else:
+            billing_line = "Renews monthly · Cancel anytime in Settings\\."
+        return (
+            "🆓 *Free Plan Active* \\(Daily 9 AM Digest\\)\n\n"
+            f"⚡ *Pro* checks {portal_phrase} regularly and alerts you as matching roles are detected\\.\n"
+            f"{billing_line}"
+        )
+
     price_tag = f" \\({escape_md(f'₹{price_val}/mo')}\\)" if price_val else ""
     return (
         "🆓 *Free Plan Active* \\(Daily Curated Feed\\)\n\n"
@@ -1400,63 +1419,86 @@ def _pricing_block(pricing: dict | None) -> str:
     return f"Pro: ₹{pricing.get('current_price', 99)}/mo"
 
 
-def upgrade_early_adopter_message(pricing: dict, bot_name: str = "Froncy") -> str:
+def _format_pro_upgrade_message(pricing: dict | None, bot_name: str = "Froncy", tracked_count: int | None = None) -> str:
+    """Shared outcome-first Pro upgrade page (RFC-016 Release C, recoverable via UPGRADE_COPY_V2)."""
+    from config import settings
+    from db.company_prefs import FREE_FOLLOW_LIMIT
+    from utils.helpers import format_tracked_companies_count
+    from utils.limits import get_limit
+
+    price_val = (pricing or {}).get("current_price")
+    if not getattr(settings, "UPGRADE_COPY_V2", True):
+        price_str = f"₹{price_val}/month" if price_val else "Monthly Plan"
+        return (
+            f"🚀 *{escape_md(bot_name)} Pro*\n\n"
+            f"💎 *{escape_md(price_str)}*\n\n"
+            "━━━━━━━━━━━━━━━━━━━━\n\n"
+            "*Stop searching\\. Get relevant jobs delivered to you\\.*\n\n"
+            f"{escape_md(bot_name)} monitors company career pages we track and sends you job opportunities matching your skills and experience directly on Telegram\\.\n\n"
+            "*What Pro unlocks:*\n\n"
+            "⚡ New\\-match Telegram alerts\n\n"
+            "📬 8 curated jobs daily \\(Free: 5\\)\n\n"
+            "🎯 Full match scores \\& skill\\-gap analysis\n\n"
+            "🏢 Unlimited company watchlist\n\n"
+            "🔎 Browse active jobs with advanced filters\n\n"
+            "📋 Application tracking \\& follow\\-up reminders\n\n"
+            "━━━━━━━━━━━━━━━━━━━━\n\n"
+            "Renews monthly\\. Cancel anytime in Settings\\."
+        )
+
+    free_follows = FREE_FOLLOW_LIMIT
+    free_apps = get_limit("free", "application_tracking_max") or 10
+    free_browse = get_limit("free", "browse_max") or 10
+    pro_browse = get_limit("pro", "browse_max") or 200
+    free_digest = get_limit("free", "jobs_per_day") or 5
+
+    count_str = format_tracked_companies_count(tracked_count)
+    portal_phrase = (
+        f"the {escape_md(count_str)} company career pages we monitor"
+        if count_str != "curated"
+        else "the company career pages we monitor"
+    )
+
+    if price_val:
+        price_int = int(price_val)
+        daily_val = round(float(price_val) / 30.0, 1)
+        price_label = escape_md(f"₹{price_int}/month")
+        daily_label = escape_md(f"~₹{daily_val}/day")
+        price_block = f"💎 *{price_label}* _\\({daily_label}\\)_"
+    else:
+        price_block = "💎 *Monthly Pro Pass*"
+
+    return (
+        f"🚀 *{escape_md(bot_name)} Pro*\n\n"
+        f"{price_block}\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "*Apply in the first wave — don't wait for tomorrow's 9 AM digest\\.*\n\n"
+        f"Free sends a daily 9 AM summary\\. Pro alerts you on Telegram as soon as matching openings are detected from {portal_phrase}\\.\n\n"
+        "*What Pro unlocks:*\n\n"
+        "⚡ *Early Career\\-Page Alerts* \\— pinged on Telegram as roles are detected\n"
+        f"📬 *Up to 8 Curated Digest Roles* \\(Free: {free_digest}\\)\n"
+        f"🏢 *Unlimited Company Watchlist* \\(Free: {free_follows} companies\\)\n"
+        "🎯 *Full Match % \\& Missing\\-Skills Breakdown* on every role\n"
+        f"🔎 *Browse Up to {pro_browse} Filtered Roles* \\(Free: latest {free_browse}\\)\n"
+        f"📋 *Unlimited App Tracker \\& Reminders* \\(Free: {free_apps} apps\\)\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "_Renews monthly · Cancel anytime in Settings\\._"
+    )
+
+
+def upgrade_early_adopter_message(pricing: dict | None, bot_name: str = "Froncy", tracked_count: int | None = None) -> str:
     """Dynamic upgrade message for Pro tier."""
-    ea_price = pricing.get('early_adopter_price', 99)
-
-    return (
-        f"🚀 *{escape_md(bot_name)} Pro*\n\n"
-        f"💎 *₹{ea_price}/month*\n\n"
-        "━━━━━━━━━━━━━━━━━━━━\n\n"
-        "*Stop searching\\. Get relevant jobs delivered to you\\.*\n\n"
-        f"{escape_md(bot_name)} monitors 530\\+ tech company career pages and sends you job opportunities matching your skills and experience directly on Telegram\\.\n\n"
-        "*What Pro unlocks:*\n\n"
-        "⚡ New\\-match Telegram alerts \\(hourly monitoring\\)\n\n"
-        "📬 8 curated jobs daily \\(Free: 5\\)\n\n"
-        "🎯 Full match scores \\& skill\\-gap analysis\n\n"
-        "🏢 Activate your target company watchlist\n\n"
-        "🔎 Browse all active jobs with advanced filters\n\n"
-        "📋 Application tracking \\& follow\\-up reminders\n\n"
-        "━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"*Keep using LinkedIn and Naukri\\. {escape_md(bot_name)} gives you another source of relevant opportunities\\.*\n\n"
-        "Cancel anytime\\. No hidden charges\\."
-    )
+    return _format_pro_upgrade_message(pricing, bot_name=bot_name, tracked_count=tracked_count)
 
 
-def upgrade_regular_message(pricing: dict, bot_name: str = "Froncy") -> str:
+def upgrade_regular_message(pricing: dict | None, bot_name: str = "Froncy", tracked_count: int | None = None) -> str:
     """Dynamic upgrade message after early adopter period ends."""
-    price = pricing.get('current_price', 99)
-    return (
-        f"🚀 *{escape_md(bot_name)} Pro*\n\n"
-        f"💎 *₹{price}/month*\n\n"
-        "━━━━━━━━━━━━━━━━━━━━\n\n"
-        "*Stop searching\\. Get relevant jobs delivered to you\\.*\n\n"
-        f"{escape_md(bot_name)} monitors 530\\+ tech company career pages and sends you job opportunities matching your skills and experience directly on Telegram\\.\n\n"
-        "*What Pro unlocks:*\n\n"
-        "⚡ New\\-match Telegram alerts \\(hourly monitoring\\)\n\n"
-        "📬 8 curated jobs daily \\(Free: 5\\)\n\n"
-        "🎯 Full match scores \\& skill\\-gap analysis\n\n"
-        "🏢 Activate your target company watchlist\n\n"
-        "🔎 Browse all active jobs with advanced filters\n\n"
-        "📋 Application tracking \\& follow\\-up reminders\n\n"
-        "━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"*Keep using LinkedIn and Naukri\\. {escape_md(bot_name)} gives you another source of relevant opportunities\\.*\n\n"
-        "Cancel anytime\\. No hidden charges\\."
-    )
+    return _format_pro_upgrade_message(pricing, bot_name=bot_name, tracked_count=tracked_count)
 
 
 def upgrade_plans(current_plan: str) -> str:
     """Legacy fallback — handlers now call upgrade_early_adopter_message or upgrade_regular_message."""
-    return (
-        "💎 *Upgrade to Pro*\n\n"
-        "*What you unlock:*\n"
-        "✅ Unlimited web dev jobs daily\n"
-        "✅ Full match scores on every listing\n"
-        "✅ Curated daily feed of top matching jobs\n"
-        "✅ Browse all active jobs in database\n"
-        "✅ Application tracker \\+ 7\\-day reminders\n\n"
-        "All for less than a cup of chai\\. ☕"
-    )
+    return _format_pro_upgrade_message(None, bot_name="Froncy")
 
 
 # ──────────────────────────────────────────────

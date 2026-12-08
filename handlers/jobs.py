@@ -267,15 +267,25 @@ async def view_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     filter_sig = "|".join(f"{k}={filters.get(k, '')}" for k in ("stream", "exp", "loc", "time", "match"))
 
     if plan == "free":
-        # Free users: latest/top 10 active visible & location-compatible jobs (up to 2 pages of 5)
-        if page > 2:
-            # Block pagination beyond page 2 (10 jobs) for free users
+        # Free users: latest/top jobs capped by browse_max limit (up to 2 pages of 5)
+        free_browse_limit = get_limit("free", "browse_max") or 10
+        pro_browse_limit = get_limit("pro", "browse_max") or 200
+        max_free_pages = max(1, free_browse_limit // 5)
+        if page > max_free_pages:
+            from services.pricing_service import get_current_pricing
+            price_suffix = ""
+            try:
+                p = await get_current_pricing(get_pool())
+                if p and p.get("current_price"):
+                    price_suffix = f" (₹{int(p['current_price'])}/mo)"
+            except Exception:
+                pass
             msg = (
-                "🔒 *100\\+ more jobs available with Pro*\n\n"
-                "Upgrade to browse all jobs with personalized match scores and filters\\."
+                f"🔒 *Free Browse shows the latest {free_browse_limit} roles*\n\n"
+                f"Upgrade to Pro to browse up to {pro_browse_limit} filtered roles with full match scores and skill\\-gap insights\\."
             )
             kb = keyboards.InlineKeyboardMarkup([
-                [keyboards.InlineKeyboardButton("💎 Go Pro (₹99/mo)", callback_data="upgrade_pro")],
+                [keyboards.InlineKeyboardButton(f"⚡ Unlock Full Browse{price_suffix}", callback_data="upgrade_pro")],
                 [keyboards.InlineKeyboardButton("🔙 Back to Menu", callback_data="back_menu")]
             ])
             if update.callback_query:

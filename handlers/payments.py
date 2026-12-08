@@ -37,16 +37,39 @@ async def upgrade_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await update.message.reply_text(msg, parse_mode="MarkdownV2")
         return
 
-    # Get dynamic pricing
+    # Get dynamic pricing + 7-day healthy company count (fail-safe)
+    from config import settings
+    from db.career_sources import get_tracked_companies_summary
     db_pool = get_pool()
-    pricing = await get_current_pricing(db_pool)
+    pricing = None
+    try:
+        pricing = await get_current_pricing(db_pool)
+    except Exception as e:
+        logger.warning(f"Could not fetch pricing in upgrade_command: {e}")
 
-    if pricing["is_early_adopter_active"]:
-        msg = messages.upgrade_early_adopter_message(pricing, bot_name=context.bot.first_name)
-        btn_label = f"💳 Lock in ₹{pricing['current_price']}/mo Now"
+    tracked_count = None
+    try:
+        summary = await get_tracked_companies_summary()
+        tracked_count = summary.get("count") or None
+    except Exception:
+        pass
+
+    use_v2 = getattr(settings, "UPGRADE_COPY_V2", True)
+    logger.info(f"[Funnel] event=upgrade_page_viewed user={user_id} bot={bot_id} copy_v2={use_v2}")
+
+    price_val = (pricing or {}).get("current_price")
+    if (pricing or {}).get("is_early_adopter_active"):
+        msg = messages.upgrade_early_adopter_message(pricing, bot_name=context.bot.first_name, tracked_count=tracked_count)
+        if use_v2:
+            btn_label = f"⚡ Unlock Instant Alerts (₹{int(price_val)}/mo)" if price_val else "⚡ Unlock Instant Alerts (Pro)"
+        else:
+            btn_label = f"💳 Lock in ₹{int(price_val)}/mo Now" if price_val else "💳 Upgrade to Pro"
     else:
-        msg = messages.upgrade_regular_message(pricing, bot_name=context.bot.first_name)
-        btn_label = f"💳 Upgrade to Pro (₹{pricing['current_price']}/mo)"
+        msg = messages.upgrade_regular_message(pricing, bot_name=context.bot.first_name, tracked_count=tracked_count)
+        if use_v2:
+            btn_label = f"⚡ Unlock Instant Alerts (₹{int(price_val)}/mo)" if price_val else "⚡ Unlock Instant Alerts (Pro)"
+        else:
+            btn_label = f"💳 Upgrade to Pro (₹{int(price_val)}/mo)" if price_val else "💳 Upgrade to Pro"
 
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton(btn_label, callback_data="upgrade_pro")],
@@ -80,19 +103,42 @@ async def checkout_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             logger.info(f"[OnbPreviewClick] user={user_id} bot={bot_id} action=upgrade source=onb_preview")
     except Exception:
         pass
-    db_pool = get_pool()
-    pricing = await get_current_pricing(db_pool)
+    from config import settings
+    use_v2 = getattr(settings, "UPGRADE_COPY_V2", True)
+    src_label = "onb_preview" if ("Profile setup complete" in (getattr(query.message, "text", None) or "") or "Free Plan Active" in (getattr(query.message, "text", None) or "")) else "upgrade_cta"
+    logger.info(f"[Funnel] event=upgrade_tap user={user_id} bot={bot_id} src={src_label} copy_v2={use_v2}")
 
+    db_pool = get_pool()
     back_kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🔙 Back to Plans", callback_data="menu_upgrade")]
     ])
 
     try:
+        pricing = await get_current_pricing(db_pool)
+    except Exception as e:
+        logger.warning(f"Pricing fetch failed during checkout for user={user_id}: {e}")
+        pricing = None
+
+    raw_amount = (pricing or {}).get("current_price")
+    try:
+        amount = int(raw_amount) if raw_amount is not None else 0
+    except (TypeError, ValueError):
+        amount = 0
+
+    if amount <= 0:
+        logger.warning(f"[Funnel] event=checkout_blocked reason=pricing_unavailable user={user_id} bot={bot_id}")
+        await query.edit_message_text(
+            "⚠️ *Pricing is temporarily unavailable\\.*\n\n"
+            "We couldn't load the live plan price right now, so checkout was paused safely\\. Please try again shortly\\.",
+            reply_markup=back_kb,
+            parse_mode="MarkdownV2",
+        )
+        return
+
+    try:
         await query.edit_message_text("⏳ Generating secure payment link...")
 
-        is_early = pricing["is_early_adopter_active"]
-        amount = pricing["current_price"]
-        
+        is_early = bool((pricing or {}).get("is_early_adopter_active", False))
         # Get the Guru bot_id so the subscription is attributed to the correct tenant
         bot_id = context.bot_data.get("bot_id", 1)
 
@@ -106,15 +152,30 @@ async def checkout_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
 
         if url:
+            logger.info(f"[Funnel] event=checkout_opened user={user_id} bot={bot_id} amount={amount} copy_v2={use_v2}")
             price_label = f"₹{amount}"
+            daily_val = round(float(amount) / 30.0, 1)
             kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"💳 Pay {price_label} (Tap Here)", url=url)],
+                [InlineKeyboardButton(f"💳 Pay {price_label}/mo (Tap Here)", url=url)],
                 [InlineKeyboardButton("🔙 Back to Plans", callback_data="menu_upgrade")]
             ])
+            if use_v2:
+                plan_line = escape_md(f"Plan: Pro — ₹{amount}/month (renews monthly · ~₹{daily_val}/day)")
+                checkout_text = (
+                    "✅ *Your checkout link is ready\\!*\n\n"
+                    f"*{plan_line}*\n"
+                    "Tap below to complete payment securely via Razorpay\\.\n\n"
+                    "Your Pro access activates once payment is confirmed\\.\n"
+                    "_Cancel anytime in Settings\\._"
+                )
+            else:
+                checkout_text = (
+                    f"✅ *Your payment link is ready\\!*\n\n"
+                    f"Tap the button below to upgrade to *Pro* securely via Razorpay\\.\n\n"
+                    "Your account upgrades automatically within 1 minute of payment\\."
+                )
             await query.edit_message_text(
-                f"✅ *Your payment link is ready\\!*\n\n"
-                f"Tap the button below to upgrade to *Pro* securely via Razorpay\\.\n\n"
-                "Your account upgrades automatically within 1 minute of payment\\.",
+                checkout_text,
                 reply_markup=kb,
                 parse_mode="MarkdownV2"
             )

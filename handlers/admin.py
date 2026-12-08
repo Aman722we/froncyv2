@@ -1924,7 +1924,7 @@ async def grantpro_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 f"🎉 <b>{bot_name} Pro Activated!</b>\n\n"
                 f"Hey {user_name}! You've been granted <b>{days} days</b> of {bot_name} Pro access (valid until <b>{exp_str}</b>).\n\n"
                 f"⚡ <b>What you get:</b>\n"
-                f"• Direct alerts from 530+ company career pages as soon as they go live\n"
+                f"• Direct alerts from the company career pages we monitor as openings are detected\n"
                 f"• Full job match scores and skill gap breakdowns\n"
                 f"• Direct application links without delays\n\n"
                 f"Use /menu or /jobs to start exploring!"
@@ -2045,7 +2045,7 @@ async def granttrial_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
             dm_text = (
                 f"🎉 <b>{bot_name} Pro Trial Activated!</b>\n\n"
                 f"Hey {user_name}! You've been granted a <b>{days}-day Pro Trial</b> (valid until <b>{exp_str}</b>).\n\n"
-                f"⚡ You will now receive instant alerts from 530+ tech company career pages as new jobs matching your profile go live.\n\n"
+                f"⚡ You will now receive alerts from the company career pages we monitor as new jobs matching your profile are detected.\n\n"
                 f"Use /menu to explore your trial features!"
             )
 

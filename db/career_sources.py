@@ -134,6 +134,7 @@ async def get_tracked_companies_summary(cache_ttl_seconds: int = 3600) -> dict:
             FROM career_sources
             WHERE is_active = TRUE
               AND last_successful_check_at IS NOT NULL
+              AND last_successful_check_at >= NOW() - INTERVAL '7 days'
               AND company_name IS NOT NULL
               AND TRIM(company_name) <> ''
             ORDER BY last_successful_check_at DESC

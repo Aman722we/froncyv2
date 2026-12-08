@@ -939,8 +939,8 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                     f"🎯 *{best_score}% Match*\n\n"
                     f"⚡ Direct from company careers • {escape_md(freshness)}\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"💎 *Pro members get instant drops like this for every opening.*\n"
-                    f"_This high\\-match weekly sample is on us!_"
+                    f"💎 *Pro members get alerts right as matching roles are detected\\.*\n"
+                    f"_Renews monthly · Cancel anytime in Settings · This weekly sample is on us\\!_"
                 )
 
                 if base_url:

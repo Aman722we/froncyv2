@@ -73,8 +73,17 @@ async def company_action_callback(update: Update, context: ContextTypes.DEFAULT_
             await _update_alert_keyboard_row(query, company_id, is_following=True)
         else:
             if plan not in ("pro", "trial", "proplus", "premium"):
+                from db.company_prefs import FREE_FOLLOW_LIMIT
+                from services.pricing_service import get_current_pricing
+                price_suffix = ""
+                try:
+                    p = await get_current_pricing(get_pool())
+                    if p and p.get("current_price"):
+                        price_suffix = f" (₹{int(p['current_price'])}/mo)"
+                except Exception:
+                    pass
                 await query.answer(
-                    "💎 Free tier limit reached (5/5). Upgrade to Pro to follow unlimited companies!",
+                    f"💎 Free tier limit reached ({FREE_FOLLOW_LIMIT}/{FREE_FOLLOW_LIMIT}). Upgrade to Pro to follow unlimited companies!",
                     show_alert=True
                 )
                 bot_name = (context.bot.first_name or "Froncy") if context and context.bot else "Froncy"
@@ -83,11 +92,11 @@ async def company_action_callback(update: Update, context: ContextTypes.DEFAULT_
                         chat_id=user_id,
                         text=(
                             f"💎 *Company Watchlist Limit Reached*\n\n"
-                            f"Free members can follow up to *5 Dream Companies*\\.\n"
-                            f"Upgrade to *{escape_md(bot_name)} Pro* to follow *unlimited companies* and unlock Watchlist\\-Only instant drops\\!"
+                            f"Free members can follow up to *{FREE_FOLLOW_LIMIT} Dream Companies*\\.\n"
+                            f"Upgrade to *{escape_md(bot_name)} Pro* to follow *unlimited companies* and unlock Watchlist\\-Only alerts\\!"
                         ),
                         reply_markup=InlineKeyboardMarkup([
-                            [InlineKeyboardButton("💎 Upgrade to Pro (₹99/mo)", callback_data="upgrade_pro")],
+                            [InlineKeyboardButton(f"⚡ Unlock Unlimited Watchlist{price_suffix}", callback_data="upgrade_pro")],
                             [InlineKeyboardButton("⚙️ Manage Follows", callback_data="settings_comp_edit_follows")]
                         ]),
                         parse_mode="MarkdownV2"
@@ -269,16 +278,20 @@ async def settings_companies_menu(update: Update, context: ContextTypes.DEFAULT_
     else:
         buttons.append([InlineKeyboardButton("🔒 Mode: All Companies • Pro for Watchlist", callback_data="upgrade_pro")])
 
-    # Tracked Companies Directory button (500+ floor + bot_name)
+    # Tracked Companies Directory button (7d healthy count + bot_name)
     from utils.helpers import format_tracked_companies_count
-    display_count = "500+"
+    display_count = "curated"
     try:
         from db.career_sources import get_tracked_companies_summary
         summary = await get_tracked_companies_summary()
         display_count = format_tracked_companies_count(summary.get("count"))
     except Exception:
         pass
-    dir_label = f"📋 Tracked Companies by {bot_name} ({display_count})"
+    dir_label = (
+        f"📋 Tracked Companies by {bot_name} ({display_count})"
+        if display_count != "curated"
+        else f"📋 Tracked Companies by {bot_name}"
+    )
     buttons.append([InlineKeyboardButton(dir_label, callback_data="settings_comp_directory")])
 
     buttons.append([InlineKeyboardButton("🔙 Back to Menu", callback_data="back_menu")])
@@ -313,9 +326,14 @@ async def settings_comp_directory(update: Update, context: ContextTypes.DEFAULT_
         else "_No active sources synced yet\\._"
     )
 
+    count_phrase = (
+        f"*{escape_md(display_count)}* verified company career portals"
+        if display_count != "curated"
+        else "verified company career portals"
+    )
     text = (
         f"📋 *{escape_md(bot_name)} Tracked Companies*\n\n"
-        f"We actively monitor *{escape_md(display_count)}* verified company career portals on an hourly crawl\\.\n\n"
+        f"We monitor {count_phrase} regularly for new openings\\.\n\n"
         f"*Recently synced examples:*\n"
         f"{samples_block}\n\n"
         "🔍 Use *Search Company* to check if your target company is tracked and follow it for priority alerts\\."

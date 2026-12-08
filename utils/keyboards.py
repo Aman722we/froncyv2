@@ -139,7 +139,11 @@ def onboarding_complete_keyboard(
     if tracked_url:
         from utils.helpers import format_tracked_companies_count
         display_count = format_tracked_companies_count(tracked_count)
-        label = f"📋 Tracked Companies by {bot_name} ({display_count})"
+        label = (
+            f"📋 Tracked Companies by {bot_name} ({display_count})"
+            if display_count != "curated"
+            else f"📋 Tracked Companies by {bot_name}"
+        )
         rows.append([InlineKeyboardButton(label, url=tracked_url)])
     return InlineKeyboardMarkup(rows)
 
@@ -167,8 +171,17 @@ def onboarding_plan_actions_keyboard(
     """Action keyboard attached to post-onboarding plan status message 2."""
     rows = []
     if plan == "free":
-        price_suffix = f" (₹{upgrade_price}/mo)" if upgrade_price else ""
-        rows.append([InlineKeyboardButton(f"💎 Upgrade to Pro{price_suffix}", callback_data="upgrade_pro")])
+        from config import settings
+        if getattr(settings, "UPGRADE_COPY_V2", True):
+            cta_label = (
+                f"⚡ Unlock Instant Alerts (₹{upgrade_price}/mo)"
+                if upgrade_price
+                else "⚡ Unlock Instant Alerts (Pro)"
+            )
+        else:
+            price_suffix = f" (₹{upgrade_price}/mo)" if upgrade_price else ""
+            cta_label = f"💎 Upgrade to Pro{price_suffix}"
+        rows.append([InlineKeyboardButton(cta_label, callback_data="upgrade_pro")])
 
     rows.append([
         InlineKeyboardButton("💼 Browse Daily Feed", callback_data="menu_daily"),
@@ -178,7 +191,11 @@ def onboarding_plan_actions_keyboard(
     if tracked_url:
         from utils.helpers import format_tracked_companies_count
         display_count = format_tracked_companies_count(tracked_count)
-        label = f"📋 Tracked Companies by {bot_name} ({display_count})"
+        label = (
+            f"📋 Tracked Companies by {bot_name} ({display_count})"
+            if display_count != "curated"
+            else f"📋 Tracked Companies by {bot_name}"
+        )
         rows.append([InlineKeyboardButton(label, url=tracked_url)])
 
     return InlineKeyboardMarkup(rows)
