@@ -237,11 +237,16 @@ async def _send_daily_alerts():
 
                     new_jobs = await count_new_jobs_since(now_utc - timedelta(hours=24))
                     pro_delivered = 0
+                    pro_sent_map = {}
                     if plan == "free":
-                        from db.tracker import count_pro_delivered_jobs
-                        pro_delivered = await count_pro_delivered_jobs([j["id"] for j in jobs])
+                        from db.tracker import count_pro_delivered_jobs, get_pro_earliest_sent_map
+                        jids = [j["id"] for j in jobs]
+                        pro_delivered, pro_sent_map = await asyncio.gather(
+                            count_pro_delivered_jobs(jids),
+                            get_pro_earliest_sent_map(jids),
+                        )
 
-                    msg = format_daily_feed_message(jobs, plan, total_active_jobs, user=user_dict, new_jobs=new_jobs, pro_delivered_count=pro_delivered)
+                    msg = format_daily_feed_message(jobs, plan, total_active_jobs, user=user_dict, new_jobs=new_jobs, pro_delivered_count=pro_delivered, pro_sent_map=pro_sent_map, now_utc=now_utc)
                     kb = keyboards.daily_feed_keyboard(jobs, plan)
 
                     target_app = get_app_for_bot_id(bot_id) or _bot_app
@@ -341,13 +346,19 @@ async def _send_daily_alerts():
 
                 new_jobs = _compute_matched_new_24h(jobs, now_utc)
                 pro_delivered = 0
+                pro_sent_map = {}
                 if plan == "free":
-                    from db.tracker import count_pro_delivered_jobs
-                    pro_delivered = await count_pro_delivered_jobs([j["id"] for j in jobs])
+                    from db.tracker import count_pro_delivered_jobs, get_pro_earliest_sent_map
+                    jids = [j["id"] for j in jobs]
+                    pro_delivered, pro_sent_map = await asyncio.gather(
+                        count_pro_delivered_jobs(jids),
+                        get_pro_earliest_sent_map(jids),
+                    )
 
                 msg = format_daily_feed_message(
                     jobs, plan, total_active_jobs,
                     user=entry["user"], new_jobs=new_jobs, pro_delivered_count=pro_delivered,
+                    pro_sent_map=pro_sent_map, now_utc=now_utc,
                 )
                 kb = keyboards.daily_feed_keyboard(jobs, plan)
 

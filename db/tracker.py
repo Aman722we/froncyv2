@@ -271,33 +271,63 @@ async def log_instant_alert_sent(telegram_id: int, job_id: int) -> None:
         logger.warning(f"Could not log instant alert sent (non-critical): {e}")
 
 
-async def count_pro_delivered_jobs(job_ids: list[int], min_hours_prior: float = 2.0) -> int:
+async def get_pro_earliest_sent_map(
+    job_ids: list[int],
+    min_hours_prior: float = 2.0,
+    min_pro_users: int = 2,
+) -> dict[int, datetime]:
+    """Return {job_id: earliest_sent_at} for jobs alerted to >= min_pro_users distinct Pro/Trial users
+    whose earliest alert occurred at least min_hours_prior hours ago.
+    Privacy rule: min_pro_users >= 2 prevents identifying any individual Pro user's alert timing.
     """
-    Returns count of unique jobs in job_ids that were sent as instant alerts
-    to Pro members at least min_hours_prior hours ago.
-    100% computed from real database logs.
-    """
-    if not job_ids:
-        return 0
-    pool = get_pool()
+    clean_ids = [int(jid) for jid in (job_ids or []) if jid is not None]
+    if not clean_ids:
+        return {}
+    from utils.helpers import INSTANT_ALERT_ELIGIBLE_PLANS
     try:
+        pool = get_pool()
         async with pool.acquire() as conn:
-            count = await conn.fetchval(
+            rows = await conn.fetch(
                 """
-                SELECT COUNT(DISTINCT s.job_id)
+                SELECT s.job_id, MIN(s.sent_at) AS earliest_sent_at
                 FROM instant_alerts_sent s
                 JOIN users u ON s.telegram_id = u.telegram_id
                 WHERE s.job_id = ANY($1::int[])
-                  AND u.plan IN ('pro', 'trial', 'proplus', 'premium')
-                  AND s.sent_at <= NOW() - ($2 || ' hours')::INTERVAL
+                  AND u.plan = ANY($2::text[])
+                GROUP BY s.job_id
+                HAVING COUNT(DISTINCT s.telegram_id) >= $3
+                   AND MIN(s.sent_at) <= NOW() - make_interval(hours => $4::double precision)
                 """,
-                job_ids,
-                str(min_hours_prior)
+                clean_ids,
+                list(INSTANT_ALERT_ELIGIBLE_PLANS),
+                int(min_pro_users),
+                float(min_hours_prior),
             )
-            return count or 0
+            return {
+                int(r["job_id"]): r["earliest_sent_at"]
+                for r in (rows or [])
+                if r.get("earliest_sent_at") is not None
+            }
     except Exception as e:
-        logger.warning(f"Could not count pro delivered jobs (non-critical): {e}")
-        return 0
+        logger.warning(f"Could not query pro earliest sent map (non-critical): {e}")
+        return {}
+
+
+async def count_pro_delivered_jobs(
+    job_ids: list[int],
+    min_hours_prior: float = 2.0,
+    min_pro_users: int = 2,
+) -> int:
+    """
+    Returns count of unique jobs in job_ids that were sent as instant alerts
+    to at least min_pro_users distinct Pro/Trial users at least min_hours_prior hours ago.
+    """
+    sent_map = await get_pro_earliest_sent_map(
+        job_ids,
+        min_hours_prior=min_hours_prior,
+        min_pro_users=min_pro_users,
+    )
+    return len(sent_map)
 
 
 async def log_hr_request_click(telegram_id: int, job_id: int | None, source: str = "other") -> None:
