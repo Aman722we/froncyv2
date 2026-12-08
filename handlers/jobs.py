@@ -248,8 +248,20 @@ async def view_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     f_stream = filters.get("stream", "mine")
     ignore_role = True if f_stream == "all" else False
     
+    from db.company_prefs import get_user_company_prefs
+    from utils.visibility import is_job_visible_to_user
+    from utils.geo_classifier import matches_user_location_pref
+    from config import settings
+
+    raw_flag = bool(getattr(settings, "BROWSE_SOFT_RANKING", False))
+    test_users_raw = str(getattr(settings, "BROWSE_SOFT_RANKING_TEST_USERS", "") or "")
+    test_user_ids = {int(x.strip()) for x in test_users_raw.split(",") if x.strip().isdigit()}
+    use_browse_soft = raw_flag or (user_id in test_user_ids)
+    retention_days = int(getattr(settings, "JOB_RETENTION_DAYS", 14))
+    filter_sig = "|".join(f"{k}={filters.get(k, '')}" for k in ("stream", "exp", "loc", "time", "match"))
+
     if plan == "free":
-        # Free users: latest 10 active jobs from database (up to 2 pages of 5)
+        # Free users: latest/top 10 active visible & location-compatible jobs (up to 2 pages of 5)
         if page > 2:
             # Block pagination beyond page 2 (10 jobs) for free users
             msg = (
@@ -266,15 +278,62 @@ async def view_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             else:
                 await update.message.reply_text(msg, reply_markup=kb, parse_mode="MarkdownV2")
             return
-        all_jobs = await get_manual_jobs(limit=10, offset=0)
-        from db.company_prefs import get_user_company_prefs
-        from utils.visibility import is_job_visible_to_user
-        u_mutes, u_follows = await get_user_company_prefs(user_id, is_pro=False)
-        all_jobs = [j for j in all_jobs if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="browse")]
-        filtered_jobs = all_jobs
+        if use_browse_soft:
+            from db.manual_jobs import get_browse_candidates
+            u_mutes, u_follows = await get_user_company_prefs(user_id, is_pro=False)
+            eligible_jobs = await get_browse_candidates(
+                user_dict,
+                max_age_days=retention_days,
+                pool_limit=600,
+                ignore_role_filter=ignore_role,
+                include_different_stream=False,
+                filter_key=filter_sig,
+                user_mutes=u_mutes,
+                user_follows=u_follows,
+            )
+            filtered_jobs = eligible_jobs[:10]
+            total_active_jobs = len(eligible_jobs)
+        else:
+            raw_jobs, (u_mutes, u_follows) = await asyncio.gather(
+                get_manual_jobs(limit=50, offset=0),
+                get_user_company_prefs(user_id, is_pro=False),
+            )
+            filtered_jobs = [
+                j for j in raw_jobs
+                if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="browse")
+                and matches_user_location_pref(user_dict.get("location_pref"), j)
+            ][:10]
     else:
-        # Pro / Trial: personalized, browse all (high limit)
-        all_jobs = await get_personalized_manual_jobs(user_dict, limit=200, ignore_role_filter=ignore_role, bot_id=bot_id)
+        # Pro / Trial: personalized, browse across full fresh pool (up to retention window)
+        if use_browse_soft:
+            from db.manual_jobs import get_browse_candidates
+            u_mutes, u_follows = await get_user_company_prefs(user_id, is_pro=True)
+            all_jobs = await get_browse_candidates(
+                user_dict,
+                max_age_days=retention_days,
+                pool_limit=600,
+                ignore_role_filter=ignore_role,
+                include_different_stream=ignore_role,
+                filter_key=filter_sig,
+                user_mutes=u_mutes,
+                user_follows=u_follows,
+            )
+        else:
+            (u_mutes, u_follows), candidate_jobs = await asyncio.gather(
+                get_user_company_prefs(user_id, is_pro=True),
+                get_personalized_manual_jobs(
+                    user_dict,
+                    limit=200,
+                    max_age_days=retention_days,
+                    ignore_role_filter=ignore_role,
+                    bot_id=bot_id,
+                ),
+            )
+            all_jobs = [
+                j for j in candidate_jobs
+                if is_job_visible_to_user(user_dict, j, u_mutes, u_follows, context="browse")
+                and matches_user_location_pref(user_dict.get("location_pref"), j)
+            ]
         # Apply filters for Pro/Trial
         filtered_jobs = []
         f_exp = filters.get("exp", "any")
@@ -335,6 +394,8 @@ async def view_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.warning(f"Could not fetch applied jobs for badge: {e}")
         
     total_filtered = len(filtered_jobs)
+    if use_browse_soft and plan != "free":
+        total_active_jobs = total_filtered
     page_jobs = filtered_jobs[offset:offset+display_count]
 
     force_new = context.user_data.pop("force_new_message", False)

@@ -269,15 +269,16 @@ async def settings_companies_menu(update: Update, context: ContextTypes.DEFAULT_
     else:
         buttons.append([InlineKeyboardButton("🔒 Mode: All Companies • Pro for Watchlist", callback_data="upgrade_pro")])
 
-    # Tracked Companies Directory button (dynamic active count + bot_name)
-    dir_label = f"📋 Tracked Companies by {bot_name}"
+    # Tracked Companies Directory button (500+ floor + bot_name)
+    from utils.helpers import format_tracked_companies_count
+    display_count = "500+"
     try:
         from db.career_sources import get_tracked_companies_summary
         summary = await get_tracked_companies_summary()
-        if summary.get("count"):
-            dir_label = f"📋 Tracked Companies by {bot_name} ({summary['count']})"
+        display_count = format_tracked_companies_count(summary.get("count"))
     except Exception:
         pass
+    dir_label = f"📋 Tracked Companies by {bot_name} ({display_count})"
     buttons.append([InlineKeyboardButton(dir_label, callback_data="settings_comp_directory")])
 
     buttons.append([InlineKeyboardButton("🔙 Back to Menu", callback_data="back_menu")])
@@ -299,9 +300,10 @@ async def settings_comp_directory(update: Update, context: ContextTypes.DEFAULT_
 
     from db.career_sources import get_tracked_companies_summary
     from db.bots import get_tracked_companies_url
+    from utils.helpers import format_tracked_companies_count
 
     summary = await get_tracked_companies_summary()
-    count = summary.get("count", 0)
+    display_count = format_tracked_companies_count(summary.get("count"))
     samples = summary.get("samples", [])
     tracked_url = await get_tracked_companies_url(bot_id)
 
@@ -313,7 +315,7 @@ async def settings_comp_directory(update: Update, context: ContextTypes.DEFAULT_
 
     text = (
         f"📋 *{escape_md(bot_name)} Tracked Companies*\n\n"
-        f"We actively monitor *{count}* verified company career portals on an hourly crawl\\.\n\n"
+        f"We actively monitor *{escape_md(display_count)}* verified company career portals on an hourly crawl\\.\n\n"
         f"*Recently synced examples:*\n"
         f"{samples_block}\n\n"
         "🔍 Use *Search Company* to check if your target company is tracked and follow it for priority alerts\\."

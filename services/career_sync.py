@@ -83,30 +83,17 @@ def is_relevant_tech_job(title: str, department: str, location: str) -> bool:
 
     # 1. Location Filter (Must be India or Global Remote, drop explicitly foreign)
     if loc:
-        india_cities = [
-            "india", "bangalore", "bengaluru", "hyderabad", "pune", "mumbai", "delhi", "gurgaon", 
-            "noida", "chennai", "kolkata", "remote - ind", "apac", "asia", "global", "anywhere"
-        ]
-        is_india = any(c in loc for c in india_cities)
-        
-        # If it doesn't explicitly mention India/Global AND doesn't mention Remote, it's a local foreign job
-        if not is_india and "remote" not in loc:
-            return False
+        from utils.geo_classifier import is_location_india, is_location_foreign
+        is_india = is_location_india(location or "")
+        has_apac_or_global = bool(re.search(r'\b(apac|asia|global|worldwide|anywhere)\b', loc))
 
-        # Even if it says "Remote", drop it if it specifically locks to a foreign region and NOT India
-        if not is_india:
-            if "u.s." in loc or "u.s " in loc or loc.endswith("u.s") or "united states" in loc:
+        # If it doesn't explicitly mention India/Global AND doesn't mention Remote, it's a local foreign job
+        if not is_india and not has_apac_or_global:
+            if not re.search(r'\b(remote|wfh|work\s*from\s*home|telecommute|virtual)\b', loc):
                 return False
-            foreign_terms = [
-                "us", "usa", "united states", "uk", "united kingdom", "london", "europe", "emea", 
-                "amer", "latam", "canada", "australia", "spain", "sweden", "ireland", "germany", 
-                "france", "singapore", "poland", "romania", "netherlands", "brazil", "mexico", 
-                "colombia", "argentina", "new york", "san francisco", "seattle", "portugal", 
-                "lisbon", "japan", "tokyo", "israel", "tel aviv", "dubai", "uae"
-            ]
-            for term in foreign_terms:
-                if re.search(r'\b' + re.escape(term) + r'\b', loc):
-                    return False  # Drop explicitly foreign jobs
+            # Drop explicitly foreign / region-locked remote jobs (e.g. "Remote, US", "Indianapolis, IN", "Indiana")
+            if is_location_foreign(location or ""):
+                return False
 
     # 2. Department / Title Hard Veto (Non-Tech, Marketing, HR, Partnerships, Events)
     junk_keywords = [
@@ -558,6 +545,7 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
     from db.manual_jobs import log_jobs_sent
     from db.company_prefs import load_all_active_company_prefs
     from utils.visibility import is_job_visible_to_user
+    from utils.geo_classifier import matches_user_location_pref
 
     all_user_mutes, all_user_follows = await load_all_active_company_prefs()
 
@@ -580,6 +568,8 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
             suppressed_count = 0
             for job in eligible_jobs:
                 if not is_job_visible_to_user(user, job, u_mutes, u_follows, context="instant", now_utc=now_utc):
+                    continue
+                if not matches_user_location_pref(user.get("location_pref"), job):
                     continue
 
                 match = compute_manual_job_match(user, job)
@@ -614,7 +604,7 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
             if len(matched_items) > 5:
                 count = len(matched_items)
                 bundle_lines = [
-                    f"🚨 *NEW JOBS BUNDLE* \({count} Openings\)\n",
+                    rf"🚨 *NEW JOBS BUNDLE* \({count} Openings\)" + "\n",
                     f"We just uncovered *{count} new positions* matching your profile:\n"
                 ]
                 matched_items.sort(key=lambda x: x[1], reverse=True)
@@ -841,6 +831,8 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                     if job.get("is_aggregator") is True and job.get("company_id") not in f_follows:
                         continue
                     if not is_job_visible_to_user(f_user, job, f_mutes, f_follows, context="sample", now_utc=now_utc):
+                        continue
+                    if not matches_user_location_pref(f_user.get("location_pref"), job):
                         continue
                     m = compute_manual_job_match(f_user, job)
                     s = m.get("score", 0)

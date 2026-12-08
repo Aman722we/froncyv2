@@ -105,9 +105,9 @@ def onboarding_preview_message(
     **kwargs,
 ) -> str:
     """Message 1 of post-onboarding completion: profile saved + up to 3 spaced career-page matches."""
-    from utils.helpers import format_job_freshness
+    from utils.helpers import format_job_freshness, format_tracked_companies_count
 
-    count_str = f"{tracked_count}" if tracked_count else "curated"
+    count_str = format_tracked_companies_count(tracked_count)
     parts = ["🎉 *Profile setup complete\\!*"]
 
     if jobs:
@@ -169,9 +169,9 @@ def onboarding_plan_status_message(
     bot_name: str = "Froncy",
 ) -> str:
     """Message 2 of post-onboarding completion: active plan status and Pro alert summary."""
-    from utils.helpers import is_paid_plan
+    from utils.helpers import is_paid_plan, format_tracked_companies_count
 
-    count_str = f"{tracked_count}" if tracked_count else "curated"
+    count_str = format_tracked_companies_count(tracked_count)
 
     if is_paid_plan(plan):
         return (
@@ -780,7 +780,10 @@ def _render_job_line(i: int, job: dict, user: dict, plan: str, applied: bool = F
         
     title = escape_md(job.get("title", "Untitled"))
     company = escape_md(job.get("company") or "Unknown Company")
-    location = escape_md(job.get("location", "Remote") or "Remote")
+    raw_loc_text = (job.get("location") or "Remote").strip()
+    if len(raw_loc_text) > 100:
+        raw_loc_text = raw_loc_text[:97].rstrip() + "..."
+    location = escape_md(raw_loc_text)
     salary = escape_md(job.get("salary", "")) if job.get("salary") else ""
     raw_url = job.get("url", "") or ""
     url = raw_url.strip() if raw_url.strip().startswith("http") else ""
@@ -805,6 +808,13 @@ def _render_job_line(i: int, job: dict, user: dict, plan: str, applied: bool = F
         line += "     ✅ *Applied*\n"
     elif viewed:
         line += "     👀 *Viewed*\n"
+    fit_label = job.get("_browse_label")
+    if fit_label == "Stretch":
+        line += "     🎯 _Stretch \\(2\\+ YOE gap\\)_\n"
+    elif fit_label == "Partial fit":
+        line += "     🔸 _Partial fit \\(partial skill match\\)_\n"
+    elif fit_label == "Different stream":
+        line += "     🔀 _Different stream \\(adjacent tech role\\)_\n"
         
     job_type = job.get("job_type", "full-time") or "full-time"
     duration = job.get("duration")
