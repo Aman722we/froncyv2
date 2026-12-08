@@ -24,13 +24,22 @@ async def mark_applied_callback(update: Update, context: ContextTypes.DEFAULT_TY
         total_apps = await count_applications(user_id)
         if total_apps >= limit:
             await query.answer()
+            from services.pricing_service import get_current_pricing
+            from db.connection import get_pool
+            price_suffix = ""
+            try:
+                p = await get_current_pricing(get_pool())
+                if p and p.get("current_price"):
+                    price_suffix = f" (₹{int(p['current_price'])}/mo)"
+            except Exception:
+                pass
             msg = (
                 "⚠️ *App Tracker Limit Reached*\n\n"
-                "You have tracked your maximum of 10 applications\\.\n\n"
-                "Upgrade to Pro \\(₹99/mo\\) for unlimited tracking and follow\\-up reminders\\!"
+                f"You have tracked your maximum of {limit} applications on Free\\.\n\n"
+                "Upgrade to Pro for unlimited application tracking and follow\\-up reminders\\."
             )
             kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("💎 Upgrade (₹99/mo)", callback_data="upgrade_pro")],
+                [InlineKeyboardButton(f"⚡ Unlock Unlimited Tracker{price_suffix}", callback_data="upgrade_pro")],
                 [InlineKeyboardButton("🔙 Back to Jobs", callback_data="menu_jobs")]
             ])
             await query.edit_message_text(msg, reply_markup=kb, parse_mode="MarkdownV2")

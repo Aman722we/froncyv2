@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from loguru import logger
 from db.connection import get_pool
 
+FREE_FOLLOW_LIMIT = 5
+
 
 def build_children_hierarchy(companies: list[dict]) -> dict[int, set[int]]:
     """

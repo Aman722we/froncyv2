@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     BROWSE_SOFT_RANKING: bool = False
     BROWSE_SOFT_RANKING_TEST_USERS: str = ""  # Optional comma-separated telegram_ids for phone QA before global rollout
 
+    # RFC-016 Release C: Outcome-first Pro upgrade & funnel copy (recoverable via flag)
+    UPGRADE_COPY_V2: bool = True
+
     # Development Overrides
     DEV_TELEGRAM_BOT_TOKEN: str = ""
     DEV_DATABASE_URL: str = ""

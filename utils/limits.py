@@ -4,6 +4,7 @@ PLAN_LIMITS = {
         "cover_letters_per_day": 1,
         "ats_checks_per_day": 1,
         "saved_jobs_max": 5,
+        "browse_max": 10,
         "application_tracking_max": 10,
         "job_match_score": False,
         "follow_up_reminders": False,
@@ -16,6 +17,7 @@ PLAN_LIMITS = {
         "cover_letters_per_day": 10,
         "ats_checks_per_day": 5,
         "saved_jobs_max": 200,
+        "browse_max": 200,
         "application_tracking_max": 999,
         "job_match_score": True,
         "follow_up_reminders": True,
@@ -26,6 +28,7 @@ PLAN_LIMITS = {
         "jobs_per_day": 999,        # effectively unlimited
         "cover_letters_per_day": 10,
         "saved_jobs_max": 200,
+        "browse_max": 200,
         "application_tracking_max": 999,
         "job_match_score": True,
         "follow_up_reminders": True,

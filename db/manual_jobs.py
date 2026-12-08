@@ -947,14 +947,18 @@ def _score_onboarding_preview_candidates(
     user_mutes: set[int],
     user_follows: set[int],
     now_utc: datetime | None = None,
-    min_score: int = 50,
+    min_score: int = 45,
     max_results: int = 3,
 ) -> dict:
     """Pure synchronous scorer run in a worker thread on a copied pool snapshot.
 
     Never mutates input dicts; returns freshly copied job dicts plus bucketing & header metadata.
+    Uses DIGEST_MIN_SCORE (45) floor plus geo and push-suppression safety so freshers see eligible
+    stretch matches (e.g. 2-YOE capped at 45) without admitting foreign or senior roles.
     """
     from datetime import timedelta
+    from services.career_sync import should_suppress_push_alert
+    from utils.geo_classifier import matches_user_location_pref
     from utils.messages import compute_manual_job_match
     from utils.visibility import is_job_visible_to_user
 
@@ -988,6 +992,8 @@ def _score_onboarding_preview_candidates(
             continue
         if not is_job_visible_to_user(user, job, user_mutes, user_follows, context="browse", now_utc=now_utc):
             continue
+        if not matches_user_location_pref(user.get("location_pref"), job):
+            continue
 
         ref_ts = _to_utc(job.get("posted_at")) or _to_utc(job.get("first_seen_at"))
         if ref_ts is None:
@@ -1011,6 +1017,8 @@ def _score_onboarding_preview_candidates(
             continue
         score = int(match.get("score", 0) or 0)
         if score < min_score:
+            continue
+        if should_suppress_push_alert(user, job, match, set()):
             continue
 
         is_followed = 1 if job.get("company_id") in user_follows else 0
