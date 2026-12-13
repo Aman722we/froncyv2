@@ -45,11 +45,11 @@ async def _build_refer_message(user_id: int, bot_username: str, bot_id: int = 1,
         "💎 <b>What Pro unlocks:</b>\n\n"
         "• 8 personalised, high-match jobs in your Daily Feed\n"
         "• Telegram alerts as matching roles are detected\n"
-        "• Jobs discovered directly from the company career pages we monitor\n"
+        "• Jobs discovered directly from 500+ company career pages we monitor\n"
         "• Full job match scores and skill-gap analysis\n"
         "• Browse active jobs with advanced filters\n"
         "• Track companies you specifically want to join\n\n"
-        f"💡 {bot_name} monitors direct career portals so you spot openings earlier on Telegram.\n\n"
+        f"💡 {bot_name} monitors 500+ direct career portals so you spot openings earlier on Telegram.\n\n"
         "🔗 <b>Your referral link:</b>\n"
         f"<code>{link}</code>\n\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
@@ -61,7 +61,7 @@ async def _build_refer_message(user_id: int, bot_username: str, bot_id: int = 1,
     )
 
     from urllib.parse import quote
-    share_text = quote(f"Hey! Check out {bot_name} to get job alerts directly from company career pages 🚀")
+    share_text = quote(f"Hey! Check out {bot_name} to get job alerts directly from 500+ company career pages 🚀")
     share_url = f"https://t.me/share/url?url={quote(link)}&text={share_text}"
 
     kb = InlineKeyboardMarkup([

@@ -186,7 +186,7 @@ class TestRFC013ScorerAndRules(unittest.TestCase):
         self.assertIn("\n\n⚡ *Pro", free_plan_msg)
         self.assertIn("₹199/mo", free_plan_msg)
         self.assertNotIn("₹99/mo", free_plan_msg)
-        self.assertIn("534", free_plan_msg)
+        self.assertIn("500\\+", free_plan_msg)
 
         free_kb = onboarding_plan_actions_keyboard(plan="free", upgrade_price=199, tracked_url="https://sheet", tracked_count=534)
         flat_cbs = [btn.callback_data for row in free_kb.inline_keyboard for btn in row if btn.callback_data]
