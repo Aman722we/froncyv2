@@ -116,27 +116,22 @@ class TestGeoIndianaAndInstantAlertGate(unittest.IsolatedAsyncioTestCase):
         safe_send_mock.assert_not_awaited()
 
 
-class TestTrackedCompaniesAccurateDisplay(unittest.TestCase):
-    def test_exact_count_below_500_and_curated_fallback(self):
-        self.assertEqual(format_tracked_companies_count(381), "381")
-        self.assertEqual(format_tracked_companies_count(0), "curated")
-        self.assertEqual(format_tracked_companies_count(None), "curated")
-        self.assertEqual(format_tracked_companies_count(520), "520")
-        self.assertEqual(format_tracked_companies_count(534), "534")
+class TestTrackedCompaniesHardcoded500PlusDisplay(unittest.TestCase):
+    def test_always_displays_500_plus_across_screens_and_buttons(self):
+        for sample_count in (381, 0, None, 520, 534):
+            self.assertEqual(format_tracked_companies_count(sample_count), "500+")
 
         kb1 = onboarding_complete_keyboard(tracked_url="https://example.com/sheet", tracked_count=381, bot_name="Froncy")
         kb2 = onboarding_plan_actions_keyboard(tracked_url="https://example.com/sheet", tracked_count=381, bot_name="Froncy Frontend")
         kb_none = onboarding_complete_keyboard(tracked_url="https://example.com/sheet", tracked_count=None, bot_name="Froncy")
-        self.assertEqual(kb1.inline_keyboard[-1][0].text, "📋 Tracked Companies by Froncy (381)")
-        self.assertEqual(kb2.inline_keyboard[-1][0].text, "📋 Tracked Companies by Froncy Frontend (381)")
-        self.assertEqual(kb_none.inline_keyboard[-1][0].text, "📋 Tracked Companies by Froncy")
+        self.assertEqual(kb1.inline_keyboard[-1][0].text, "📋 Tracked Companies by Froncy (500+)")
+        self.assertEqual(kb2.inline_keyboard[-1][0].text, "📋 Tracked Companies by Froncy Frontend (500+)")
+        self.assertEqual(kb_none.inline_keyboard[-1][0].text, "📋 Tracked Companies by Froncy (500+)")
 
         msg1 = onboarding_preview_message([], header_mode="empty", tracked_count=381)
         msg2 = onboarding_plan_status_message(plan="free", pricing={"current_price": 99}, tracked_count=381)
-        self.assertIn("381", msg1)
-        self.assertNotIn("500", msg1)
-        self.assertIn("381", msg2)
-        self.assertNotIn("500", msg2)
+        self.assertIn("500\\+", msg1)
+        self.assertIn("500\\+", msg2)
 
 
 if __name__ == "__main__":

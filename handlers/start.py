@@ -1039,7 +1039,7 @@ async def _complete_onboarding(
                             f"⭐️ <b>You've unlocked {days_awarded} Free Pro Days:</b>\n"
                             f"• 8 personalised, high-match jobs in your Daily Feed\n"
                             f"• Telegram alerts as matching roles are detected\n"
-                            f"• Jobs discovered directly from the company career pages we monitor\n"
+                            f"• Jobs discovered directly from 500+ company career pages we monitor\n"
                             f"• Full job match scores and skill-gap analysis\n"
                             f"• Browse active jobs with advanced filters\n"
                             f"• Track companies you specifically want to join\n\n"

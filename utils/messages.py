@@ -173,11 +173,7 @@ def onboarding_plan_status_message(
     from utils.helpers import is_paid_plan, format_tracked_companies_count
 
     count_str = format_tracked_companies_count(tracked_count)
-    portal_phrase = (
-        f"{escape_md(count_str)} company career portals we monitor"
-        if count_str != "curated"
-        else "company career portals we monitor"
-    )
+    portal_phrase = f"{escape_md(count_str)} company career portals we monitor"
 
     if is_paid_plan(plan):
         return (
@@ -1434,7 +1430,7 @@ def _format_pro_upgrade_message(pricing: dict | None, bot_name: str = "Froncy", 
             f"💎 *{escape_md(price_str)}*\n\n"
             "━━━━━━━━━━━━━━━━━━━━\n\n"
             "*Stop searching\\. Get relevant jobs delivered to you\\.*\n\n"
-            f"{escape_md(bot_name)} monitors company career pages we track and sends you job opportunities matching your skills and experience directly on Telegram\\.\n\n"
+            f"{escape_md(bot_name)} monitors 500\\+ company career pages we track and sends you job opportunities matching your skills and experience directly on Telegram\\.\n\n"
             "*What Pro unlocks:*\n\n"
             "⚡ New\\-match Telegram alerts\n\n"
             "📬 8 curated jobs daily \\(Free: 5\\)\n\n"

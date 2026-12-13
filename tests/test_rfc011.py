@@ -193,7 +193,7 @@ class TestRFC011(unittest.IsolatedAsyncioTestCase):
         )
         flat_btns = [btn for row in kb_valid.inline_keyboard for btn in row if btn.url]
         self.assertEqual(len(flat_btns), 1)
-        self.assertEqual(flat_btns[0].text, "📋 Tracked Companies by Job Radar (520)")
+        self.assertEqual(flat_btns[0].text, "📋 Tracked Companies by Job Radar (500+)")
 
     async def test_tracked_companies_summary_counts_unlinked_and_caches(self):
         invalidate_tracked_companies_cache()

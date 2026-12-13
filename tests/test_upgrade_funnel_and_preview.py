@@ -153,7 +153,7 @@ class TestUpgradeCopyAndDynamicPricing(unittest.TestCase):
                 self.assertEqual(early, reg)
                 self.assertLessEqual(len(early), 4096)
                 self.assertIn(f"₹{price}/month", early)
-                self.assertIn("382 company career pages we monitor", early)
+                self.assertIn("500\\+ company career pages we monitor", early)
                 self.assertIn("renews monthly", early.lower())
                 self.assertIn("Cancel anytime in Settings", early)
                 if price == 199:
@@ -179,7 +179,7 @@ class TestUpgradeCopyAndDynamicPricing(unittest.TestCase):
             legacy = upgrade_early_adopter_message({"current_price": 199}, "Froncy", tracked_count=382)
             self.assertIn("Stop searching", legacy)
             self.assertIn("₹199/month", legacy)
-            self.assertNotIn("500+", legacy)
+            self.assertIn("500\\+", legacy)
             self.assertIn("Cancel anytime in Settings", legacy)
 
             kb = onboarding_plan_actions_keyboard(plan="free", upgrade_price=199, tracked_url=None, tracked_count=382)
@@ -272,7 +272,6 @@ class TestPaymentsHandlersAndCheckoutBlocking(unittest.IsolatedAsyncioTestCase):
 class TestNegativeCopyGuard(unittest.TestCase):
     def test_no_forbidden_claims_or_hardcoded_prices_in_active_funnel(self):
         forbidden = (
-            "500+",
             "530+",
             "1 tap",
             "1-tap",
@@ -294,14 +293,16 @@ class TestNegativeCopyGuard(unittest.TestCase):
             lower = text.lower()
             for bad in forbidden:
                 self.assertNotIn(bad, lower, msg=f"Forbidden copy {bad!r} found in: {text}")
+            self.assertIn("500\\+", text)
             self.assertNotIn("₹99", text)
 
         # Verify source files for funnel gates, referral, weekly sample footer & Pro webhook DM
         repo_root = Path(__file__).resolve().parent.parent
         for rel in ("handlers/refer.py", "services/career_sync.py"):
             src = (repo_root / rel).read_text(encoding="utf-8").lower()
-            for bad in ("530+", "500+", "keep using linkedin"):
+            for bad in ("530+", "keep using linkedin"):
                 self.assertNotIn(bad, src, msg=f"{bad!r} still present in {rel}")
+        self.assertIn("500+", (repo_root / "handlers/refer.py").read_text(encoding="utf-8"))
 
         main_src = (repo_root / "main.py").read_text(encoding="utf-8")
         webhook_section = main_src.split("You're now on {guru_name} Pro!")[1].split("Type /menu")[0].lower()

@@ -139,12 +139,7 @@ def onboarding_complete_keyboard(
     if tracked_url:
         from utils.helpers import format_tracked_companies_count
         display_count = format_tracked_companies_count(tracked_count)
-        label = (
-            f"📋 Tracked Companies by {bot_name} ({display_count})"
-            if display_count != "curated"
-            else f"📋 Tracked Companies by {bot_name}"
-        )
-        rows.append([InlineKeyboardButton(label, url=tracked_url)])
+        rows.append([InlineKeyboardButton(f"📋 Tracked Companies by {bot_name} ({display_count})", url=tracked_url)])
     return InlineKeyboardMarkup(rows)
 
 
@@ -191,12 +186,7 @@ def onboarding_plan_actions_keyboard(
     if tracked_url:
         from utils.helpers import format_tracked_companies_count
         display_count = format_tracked_companies_count(tracked_count)
-        label = (
-            f"📋 Tracked Companies by {bot_name} ({display_count})"
-            if display_count != "curated"
-            else f"📋 Tracked Companies by {bot_name}"
-        )
-        rows.append([InlineKeyboardButton(label, url=tracked_url)])
+        rows.append([InlineKeyboardButton(f"📋 Tracked Companies by {bot_name} ({display_count})", url=tracked_url)])
 
     return InlineKeyboardMarkup(rows)
 

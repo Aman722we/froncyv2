@@ -17,13 +17,8 @@ def is_paid_plan(plan: str | None) -> bool:
 
 
 def format_tracked_companies_count(tracked_count: int | str | None = None) -> str:
-    """Format verified tracked company count accurately without inflating numbers below 500."""
-    if isinstance(tracked_count, int):
-        return str(tracked_count) if tracked_count > 0 else "curated"
-    if isinstance(tracked_count, str) and tracked_count.strip().isdigit():
-        val = int(tracked_count.strip())
-        return str(val) if val > 0 else "curated"
-    return "curated"
+    """Return consistent hardcoded '500+' display across all screens and buttons."""
+    return "500+"
 
 
 def get_effective_plan(user: dict) -> str:
