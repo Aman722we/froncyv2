@@ -102,6 +102,7 @@ async def log_bot_activity_to_sheet(
     Safe non-raising helper: returns False if unconfigured or on error.
     """
     if not is_sheets_sync_configured():
+        logger.debug("[SheetsSync] Skipping Bot_Activity log (COMMAND_SHEET_ID or GOOGLE_SERVICE_ACCOUNT_JSON missing).")
         return False
 
     try:
@@ -246,6 +247,7 @@ async def sync_command_sheet_24h() -> bool:
     Returns True on success, False if unconfigured or failed.
     """
     if not is_sheets_sync_configured():
+        logger.debug("[SheetsSync] Skipping Bot_Activity log (COMMAND_SHEET_ID or GOOGLE_SERVICE_ACCOUNT_JSON missing).")
         return False
 
     try:

@@ -863,6 +863,12 @@ def start_scheduler():
     )
 
     # Shared Brain / Command Sheet 24h Sync — 7:30 AM IST daily (Production only)
+    from services.sheets_sync import is_sheets_sync_configured
+    logger.info(
+        f"[SheetsSync] configured={is_sheets_sync_configured()} "
+        f"sheet_id_set={bool((settings.COMMAND_SHEET_ID or '').strip())} "
+        f"sa_json_set={bool((settings.GOOGLE_SERVICE_ACCOUNT_JSON or '').strip())}"
+    )
     if settings.ENVIRONMENT == "production":
         scheduler.add_job(
             _sync_command_sheet_24h_job,
