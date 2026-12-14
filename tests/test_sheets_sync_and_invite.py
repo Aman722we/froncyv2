@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from config import settings
 from handlers.start import start_command
 from services.sheets_sync import (
+    _parse_service_account_json,
     build_live_jobs_and_stats,
     is_sheets_sync_configured,
     log_bot_activity_to_sheet,
@@ -103,6 +104,12 @@ class TestBuildLiveJobsAndStats(unittest.TestCase):
 
 
 class TestSheetsSyncClient(unittest.IsolatedAsyncioTestCase):
+    def test_parses_multiline_and_escaped_railway_service_account_json(self):
+        messy = '"{\n  \\"type\\": \\"service_account\\",\n  \\"private_key\\": \\"-----BEGIN PRIVATE KEY-----\n\\\\nABC\\\\nDEF\n-----END PRIVATE KEY-----\\\\n\\"\n}"'
+        parsed = _parse_service_account_json(messy)
+        self.assertEqual(parsed["type"], "service_account")
+        self.assertEqual(parsed["private_key"], "-----BEGIN PRIVATE KEY-----\nABC\nDEF\n-----END PRIVATE KEY-----\n")
+
     async def test_unconfigured_returns_false_cleanly(self):
         with (
             patch.object(settings, "GOOGLE_SERVICE_ACCOUNT_JSON", ""),

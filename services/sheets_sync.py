@@ -58,6 +58,27 @@ def _classify_live_stream(title: str) -> str:
     return "Other Tech"
 
 
+def _parse_service_account_json(sa_json_str: str) -> dict:
+    """Parse Service Account JSON robustly across single-line and multiline Railway ENV formats."""
+    raw = (sa_json_str or "").strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        raw = raw[1:-1].strip()
+    try:
+        info = json.loads(raw, strict=False)
+    except json.JSONDecodeError:
+        unescaped = raw.replace('\\"', '"')
+        info = json.loads(unescaped, strict=False)
+    if isinstance(info, str):
+        info = json.loads(info, strict=False)
+    pk = info.get("private_key")
+    if isinstance(pk, str):
+        pk = pk.replace("\\n", "\n")
+        # Strip accidental blank lines/spaces around PEM line wraps
+        pk = "\n".join(line.strip() for line in pk.splitlines() if line.strip()) + "\n"
+        info["private_key"] = pk
+    return info
+
+
 def _refresh_token_sync(sa_json_str: str) -> str:
     """Mint/refresh Google OAuth2 access token from Service Account JSON."""
     global _cached_creds
@@ -65,7 +86,7 @@ def _refresh_token_sync(sa_json_str: str) -> str:
     from google.oauth2 import service_account
 
     if _cached_creds is None:
-        info = json.loads(sa_json_str)
+        info = _parse_service_account_json(sa_json_str)
         _cached_creds = service_account.Credentials.from_service_account_info(
             info, scopes=[_SHEETS_SCOPE]
         )
