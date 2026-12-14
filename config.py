@@ -55,6 +55,10 @@ class Settings(BaseSettings):
     # RFC-016 Release C: Outcome-first Pro upgrade & funnel copy (recoverable via flag)
     UPGRADE_COPY_V2: bool = True
 
+    # Shared Brain / Google Sheets Ecosystem Sync (B-009)
+    GOOGLE_SERVICE_ACCOUNT_JSON: str = ""
+    COMMAND_SHEET_ID: str = ""
+
     # Development Overrides
     DEV_TELEGRAM_BOT_TOKEN: str = ""
     DEV_DATABASE_URL: str = ""

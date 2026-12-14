@@ -96,6 +96,7 @@ async def init_db() -> asyncpg.Pool:
             await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS batch_year INT;")
             await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS signup_cohort VARCHAR(50) DEFAULT 'legacy';")
             await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS signup_source VARCHAR(50) DEFAULT 'organic';")
+            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS invite_code VARCHAR(64);")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS pricing_config (
                     id                   SERIAL PRIMARY KEY,
@@ -140,6 +141,7 @@ async def init_db() -> asyncpg.Pool:
             await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS batch_year INT;")
             await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS signup_cohort VARCHAR(50) DEFAULT 'legacy';")
             await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS signup_source VARCHAR(50) DEFAULT 'organic';")
+            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS invite_code VARCHAR(64);")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS manual_jobs (
                     id               SERIAL PRIMARY KEY,
