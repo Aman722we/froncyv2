@@ -296,7 +296,7 @@ async def get_pro_earliest_sent_map(
                   AND u.plan = ANY($2::text[])
                 GROUP BY s.job_id
                 HAVING COUNT(DISTINCT s.telegram_id) >= $3
-                   AND MIN(s.sent_at) <= NOW() - make_interval(hours => $4::double precision)
+                   AND MIN(s.sent_at) <= NOW() - ($4::double precision * INTERVAL '1 hour')
                 """,
                 clean_ids,
                 list(INSTANT_ALERT_ELIGIBLE_PLANS),

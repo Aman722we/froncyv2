@@ -396,6 +396,26 @@ async def razorpay_webhook(request: Request):
             await update_user_subscription(telegram_id, plan, expires_at, customer_id, sub_id, 'active', bot_id)
             logger.info(f"[Funnel] event=payment_completed user={telegram_id} bot={bot_id} plan={plan}")
             try:
+                import asyncio as _asyncio
+                from db.users import get_user as _get_user
+                from services.sheets_sync import log_bot_activity_to_sheet
+                _u_row = await _get_user(telegram_id, bot_id=bot_id)
+                _asyncio.create_task(
+                    log_bot_activity_to_sheet(
+                        event="pro_paid",
+                        telegram_id=telegram_id,
+                        first_name=(_u_row or {}).get("first_name"),
+                        username=(_u_row or {}).get("username"),
+                        invite_code=(_u_row or {}).get("invite_code"),
+                        stream=(_u_row or {}).get("role_pref"),
+                        yoe=(_u_row or {}).get("experience_level"),
+                        plan=plan,
+                        details=f"sub={sub_id or 'none'}",
+                    )
+                )
+            except Exception as _e:
+                logger.warning(f"Failed to enqueue pro_paid sheet log: {_e}")
+            try:
                 from bot_registry import get_primary_app, get_app_for_bot_id
                 primary = get_app_for_bot_id(bot_id) or get_primary_app()
                 guru_name = primary.bot.first_name if primary else "Froncy"

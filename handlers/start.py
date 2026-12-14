@@ -2,6 +2,7 @@
 /start — Onboarding ConversationHandler.
 Flow: Welcome → Skills → Role Selection → Experience → Resume Prompt → Complete
 """
+import asyncio
 from telegram import Update
 from telegram.error import BadRequest
 from telegram.ext import (
@@ -51,6 +52,50 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     
     db_user = await get_or_create_user(user.id, user.username, user.first_name, bot_id=bot_id)
 
+    # Capture referral or coded LinkedIn invite param BEFORE returning-user early exit
+    invite_code = ""
+    if context.args:
+        arg = str(context.args[0] or "").strip()
+        if arg.startswith("ref_") and arg[4:].isdigit():
+            referrer_id = int(arg[4:])
+            if referrer_id != user.id:  # Can't refer yourself
+                context.user_data["referrer_id"] = referrer_id
+                try:
+                    pool = get_pool()
+                    async with pool.acquire() as conn:
+                        await conn.execute(
+                            """
+                            UPDATE users 
+                            SET referred_by = $1 
+                            WHERE telegram_id = $2 AND bot_id = $3 AND referred_by IS NULL
+                            """,
+                            referrer_id, user.id, bot_id
+                        )
+                except Exception as e:
+                    logger.warning(f"Failed to persist referred_by on start: {e}")
+        elif arg in ("li_pilot", "pilot") or arg.startswith("li_"):
+            invite_code = arg[:64]
+            context.user_data["signup_source"] = "linkedin_pilot"
+            context.user_data["invite_code"] = invite_code
+            try:
+                pool = get_pool()
+                async with pool.acquire() as conn:
+                    await conn.execute(
+                        """
+                        UPDATE users
+                        SET invite_code = $1,
+                            signup_source = CASE
+                                WHEN signup_source IS NULL OR signup_source = 'organic' THEN 'linkedin_pilot'
+                                ELSE signup_source
+                            END
+                        WHERE telegram_id = $2 AND bot_id = $3
+                          AND (invite_code IS NULL OR invite_code = '')
+                        """,
+                        invite_code, user.id, bot_id
+                    )
+            except Exception as e:
+                logger.warning(f"Failed to persist invite_code on start: {e}")
+
     if db_user.get("is_deleted"):
         from db.users import restore_user
         await restore_user(user.id)
@@ -89,6 +134,21 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
                 upgrade_price = pricing.get("current_price")
             except Exception:
                 pass
+        if invite_code:
+            from services.sheets_sync import log_bot_activity_to_sheet
+            asyncio.create_task(
+                log_bot_activity_to_sheet(
+                    event="started",
+                    telegram_id=user.id,
+                    first_name=user.first_name,
+                    username=user.username,
+                    invite_code=invite_code,
+                    stream=db_user.get("role_pref"),
+                    yoe=db_user.get("experience_level"),
+                    plan=plan,
+                    details="returning_invite_click",
+                )
+            )
         await update.message.reply_text(
             messages.main_menu(db_user, bot_name=context.bot.first_name),
             reply_markup=keyboards.main_menu_keyboard(plan, upgrade_price=upgrade_price),
@@ -100,41 +160,30 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     # New user → start onboarding
     context.user_data["selected_skills"] = []
 
-    # Capture referral param (e.g. /start ref_8619554269) or pilot source (e.g. /start li_pilot)
-    if context.args:
-        arg = context.args[0]
-        if arg.startswith("ref_") and arg[4:].isdigit():
-            referrer_id = int(arg[4:])
-            if referrer_id != user.id:  # Can't refer yourself
-                context.user_data["referrer_id"] = referrer_id
-                # Persist to database so server restarts don't lose the referral
-                try:
-                    pool = get_pool()
-                    async with pool.acquire() as conn:
-                        await conn.execute(
-                            """
-                            UPDATE users 
-                            SET referred_by = $1 
-                            WHERE telegram_id = $2 AND bot_id = $3 AND referred_by IS NULL
-                            """,
-                            referrer_id, user.id, bot_id
-                        )
-                except Exception as e:
-                    logger.warning(f"Failed to persist referred_by on start: {e}")
-        elif arg in ("li_pilot", "pilot") or arg.startswith("li_"):
-            context.user_data["signup_source"] = "linkedin_pilot"
-
-
-    # 🔔 Notify admin ONLY if this is their absolute first time clicking /start
-    if is_new_user:
+    # 🔔 Notify admin on first /start OR when a coded LinkedIn invite click arrives
+    if is_new_user or invite_code:
         import html
+        from services.sheets_sync import log_bot_activity_to_sheet
         first_name_esc = html.escape(user.first_name) if user.first_name else "Unknown"
         username_str = f"@{html.escape(user.username)}" if user.username else "(no username)"
-        await notify_admin(
-            context.bot,
-            f"🆕 <b>New User Joined!</b>\n"
-            f"👤 {first_name_esc} {username_str}\n"
-            f"🆔 ID: <code>{user.id}</code>"
+        code_line = f"\n🏷 Code: <code>{html.escape(invite_code)}</code>" if invite_code else ""
+        if is_new_user:
+            await notify_admin(
+                context.bot,
+                f"🆕 <b>New User Joined!</b>\n"
+                f"👤 {first_name_esc} {username_str}\n"
+                f"🆔 ID: <code>{user.id}</code>{code_line}"
+            )
+        asyncio.create_task(
+            log_bot_activity_to_sheet(
+                event="started",
+                telegram_id=user.id,
+                first_name=user.first_name,
+                username=user.username,
+                invite_code=invite_code or db_user.get("invite_code"),
+                plan=db_user.get("plan", "free"),
+                details="new_user" if is_new_user else "returning_invite_click",
+            )
         )
 
     # Jump straight to Step 1: Role Selection
@@ -1002,6 +1051,9 @@ async def _complete_onboarding(
         or "unknown"
     )
     
+    invite_code = context.user_data.get("invite_code") or saved_user.get("invite_code") or ""
+    code_suffix = f" | Code: <code>{html.escape(str(invite_code))}</code>" if invite_code else ""
+
     await notify_admin(
         context.bot,
         f"✅ <b>User Onboarded!</b>\n"
@@ -1011,7 +1063,22 @@ async def _complete_onboarding(
         f"🛠 Skills: {skills_str}\n"
         f"📍 Location: {loc_esc} | Exp: {exp_esc} yrs\n"
         f"📄 Resume: {resume_str}\n"
-        f"🏷 Source: {signup_source} | Cohort: {signup_cohort}"
+        f"🏷 Source: {signup_source} | Cohort: {signup_cohort}{code_suffix}"
+    )
+
+    from services.sheets_sync import log_bot_activity_to_sheet
+    asyncio.create_task(
+        log_bot_activity_to_sheet(
+            event="onboarded",
+            telegram_id=user_id,
+            first_name=user_tg.first_name,
+            username=user_tg.username,
+            invite_code=invite_code,
+            stream=str(role_pref),
+            yoe=str(admin_exp),
+            plan=saved_user.get("plan", "free"),
+            details=f"skills={len(admin_skills)};source={signup_source}",
+        )
     )
 
     # ✅ Process referral reward if applicable

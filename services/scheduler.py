@@ -769,6 +769,15 @@ async def _send_evening_linkedin_post_job():
         logger.error(f"❌ Evening LinkedIn post generator failed: {e}")
 
 
+async def _sync_command_sheet_24h_job():
+    """Background scheduled job: refresh Live_Jobs & Founder_Memory in Froncy_Command_Sheet every 24h."""
+    try:
+        from services.sheets_sync import sync_command_sheet_24h
+        await sync_command_sheet_24h()
+    except Exception as e:
+        logger.warning(f"⚠️ 24h Command Sheet sync failed: {e}")
+
+
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -852,6 +861,24 @@ def start_scheduler():
         name="Generate evening LinkedIn post at 5:00 PM IST",
         replace_existing=True,
     )
+
+    # Shared Brain / Command Sheet 24h Sync — 7:30 AM IST daily (Production only)
+    from services.sheets_sync import is_sheets_sync_configured
+    logger.info(
+        f"[SheetsSync] configured={is_sheets_sync_configured()} "
+        f"sheet_id_set={bool((settings.COMMAND_SHEET_ID or '').strip())} "
+        f"sa_json_set={bool((settings.GOOGLE_SERVICE_ACCOUNT_JSON or '').strip())}"
+    )
+    if settings.ENVIRONMENT == "production":
+        scheduler.add_job(
+            _sync_command_sheet_24h_job,
+            CronTrigger(hour=7, minute=30, timezone=ist),
+            id="command_sheet_sync_24h",
+            name="Sync Live_Jobs and Founder_Memory to Google Sheet at 7:30 AM IST",
+            max_instances=1,
+            coalesce=True,
+            replace_existing=True,
+        )
 
     scheduler.start()
     logger.info("📅 Scheduler started")
