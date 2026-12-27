@@ -81,6 +81,29 @@ def is_relevant_tech_job(title: str, department: str, location: str) -> bool:
     dept = (department or "").lower()
     loc = (location or "").lower()
 
+    # RFC-018 Unified Job Filter (behind flag; conservative at ingestion: only skip LLM on high-confidence DROP)
+    try:
+        from config import settings
+        if settings.UNIFIED_JOB_FILTER:
+            from utils.job_filter import (
+                DECISION_DROP,
+                HIGH_CONFIDENCE_DROP_REASONS,
+                evaluate_job_ingestion,
+            )
+            res = evaluate_job_ingestion(title=title, department=dept, location_raw=location or "")
+            if res.decision == DECISION_DROP and res.reason in HIGH_CONFIDENCE_DROP_REASONS:
+                logger.debug(
+                    f"[FilterRule v{res.rule_version}] DROP({res.reason}) title='{title[:80]}' loc='{(location or '')[:50]}'"
+                )
+                return False
+            if res.decision != "ALLOW":
+                logger.debug(
+                    f"[FilterRule v{res.rule_version}] {res.decision}({res.reason}) title='{title[:80]}'"
+                )
+            return True
+    except Exception as _fe:
+        logger.warning(f"[FilterRule] fallback to legacy gate: {_fe}")
+
     # 1. Location Filter (Must be India or Global Remote, drop explicitly foreign)
     if loc:
         from utils.geo_classifier import is_location_india, is_location_foreign
@@ -409,17 +432,53 @@ def _parse_user_yoe(raw_exp) -> int | None:
     return _EXP_LEVEL_MAP.get(val)
 
 
+async def load_india_verified_company_ids(pool, days: int = 30) -> set[int]:
+    """
+    RFC-018 dynamic India-verified company set (no hardcoded names).
+    A company is India-verified if it has >= 1 active job classified as 'india'
+    within the last `days` days. Computed once per crawl / notification cycle.
+    """
+    try:
+        from utils.job_filter import evaluate_geo_eligibility
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT DISTINCT company_id, title, location
+                FROM manual_jobs
+                WHERE is_active = TRUE
+                  AND company_id IS NOT NULL
+                  AND COALESCE(posted_at, first_seen_at) >= NOW() - make_interval(days => $1::int)
+                  AND location IS NOT NULL
+                """,
+                int(days),
+            )
+        verified: set[int] = set()
+        for r in rows:
+            cid = r["company_id"]
+            if cid in verified:
+                continue
+            if evaluate_geo_eligibility(r["title"], r["location"]).bucket == "india_tech":
+                verified.add(cid)
+        return verified
+    except Exception as e:
+        logger.warning(f"[FilterRule] Failed to load India-verified companies: {e}")
+        return set()
+
+
 def should_suppress_push_alert(
     user: dict,
     job: dict,
     match: dict,
     u_follows: set[int] | None = None,
+    india_verified_company_ids: set[int] | None = None,
+    surface: str = "instant",
 ) -> str | None:
     """
-    RFC-012 push-only quality gate (does NOT affect Daily Feed or Browse):
-    1. YOE gap gate for <= 1 YOE users (blocks min_yoe >= user_yoe + 3, or leading senior title
+    RFC-012 + RFC-018 push-only quality gate (does NOT affect Daily Feed or Browse):
+    1. RFC-018 unified surface gate (when UNIFIED_JOB_FILTER=True).
+    2. YOE gap gate for <= 1 YOE users (blocks min_yoe >= user_yoe + 3, or leading senior title
        only when min_yoe is None), unless followed company with skill_pct >= 75.
-    2. Narrow non-coding creative/media title filter for resolved engineering streams.
+    3. Narrow non-coding creative/media title filter for resolved engineering streams.
     Returns suppression reason string if blocked, else None.
     """
     title_raw = (job.get("title") or "").strip()
@@ -428,6 +487,25 @@ def should_suppress_push_alert(
     job_cid = job.get("company_id")
     skill_pct = match.get("skill_pct", 0)
     has_follow_override = bool(job_cid and job_cid in follows and skill_pct >= 75)
+
+    # 0. RFC-018 unified surface check (behind UNIFIED_JOB_FILTER flag)
+    try:
+        from config import settings
+        if settings.UNIFIED_JOB_FILTER:
+            from utils.job_filter import DECISION_ALLOW, is_allowed_on_surface
+            f_res = is_allowed_on_surface(
+                surface=surface,
+                title=title_raw,
+                location_raw=job.get("location") or "",
+                company_id=job_cid,
+                is_aggregator=bool(job.get("is_aggregator") is True),
+                user_follows=follows,
+                india_verified_company_ids=india_verified_company_ids or set(),
+            )
+            if f_res.decision != DECISION_ALLOW:
+                return f"rfc018_{f_res.reason}"
+    except Exception as _fe:
+        logger.warning(f"[FilterRule] push gate fallback: {_fe}")
 
     # 1. YOE Gate (universal gap >= 3 when both user_yoe and min_yoe are known;
     #    unknown min_yoe senior-title fallback stays scoped to <= 1 YOE freshers)
@@ -548,6 +626,9 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
     from utils.geo_classifier import matches_user_location_pref
 
     all_user_mutes, all_user_follows = await load_all_active_company_prefs()
+    india_verified_company_ids: set[int] = set()
+    if settings.UNIFIED_JOB_FILTER:
+        india_verified_company_ids = await load_india_verified_company_ids(pool, days=30)
 
     base_url = get_base_url()
 
@@ -585,7 +666,14 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                         threshold = 40
 
                 if score >= threshold:
-                    suppress_reason = should_suppress_push_alert(user, job, match, u_follows)
+                    suppress_reason = should_suppress_push_alert(
+                        user,
+                        job,
+                        match,
+                        u_follows,
+                        india_verified_company_ids=india_verified_company_ids,
+                        surface="instant",
+                    )
                     if suppress_reason:
                         suppressed_count += 1
                         if suppressed_count <= 5:
@@ -837,7 +925,14 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                     m = compute_manual_job_match(f_user, job)
                     s = m.get("score", 0)
                     if s >= 80:
-                        suppress_reason = should_suppress_push_alert(f_user, job, m, f_follows)
+                        suppress_reason = should_suppress_push_alert(
+                            f_user,
+                            job,
+                            m,
+                            f_follows,
+                            india_verified_company_ids=india_verified_company_ids,
+                            surface="sample",
+                        )
                         if suppress_reason:
                             logger.info(f"[AlertGate] Suppressed sample job #{job.get('id')} for user {f_uid}: reason={suppress_reason}")
                             continue
