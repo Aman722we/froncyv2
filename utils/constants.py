@@ -440,6 +440,16 @@ def compute_role_alignment(user_role_info: dict, job: dict) -> int:
     clean_title = _strip_ignored_title_contexts(title_raw)
     job_streams = classify_job_streams(title_raw, job.get("role_category") or "", job.get("skills") or [])
 
+    # RFC-018: Do NOT let user_stream == 'other' bypass hard non-tech vetoes
+    try:
+        from config import settings
+        if settings.UNIFIED_JOB_FILTER:
+            from utils.job_filter import DECISION_DROP, evaluate_role_purity
+            if evaluate_role_purity(title_raw).decision == DECISION_DROP:
+                return 0
+    except Exception:
+        pass
+
     # Rule 0 & Rule 1: Non-Dev Allowlist/Blocklist, QA Gate, Conflicting Title Gate
     if user_stream != "other":
         # Engineering-word blocklist overrides titles containing engineering words -> 0%

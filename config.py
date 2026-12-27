@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     # RFC-016 Release C: Outcome-first Pro upgrade & funnel copy (recoverable via flag)
     UPGRADE_COPY_V2: bool = True
 
+    # RFC-018: Unified Job Filtering, Role Purity & Geo-Eligibility Engine (default False for shadow/rollout)
+    UNIFIED_JOB_FILTER: bool = False
+
     # Shared Brain / Google Sheets Ecosystem Sync (B-009)
     GOOGLE_SERVICE_ACCOUNT_JSON: str = ""
     COMMAND_SHEET_ID: str = ""

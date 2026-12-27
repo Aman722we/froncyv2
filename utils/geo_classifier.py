@@ -212,6 +212,37 @@ def matches_user_location_pref(user_loc_pref: str | None, job: dict) -> bool:
     title = job.get("title") or ""
     wp = (job.get("workplace_type") or "").strip().lower()
 
+    # RFC-018 unified geo check (behind UNIFIED_JOB_FILTER flag)
+    try:
+        from config import settings
+        if settings.UNIFIED_JOB_FILTER:
+            from utils.job_filter import evaluate_geo_eligibility
+            g_res = evaluate_geo_eligibility(title, loc)
+            if not g_res.allowed_for_india and g_res.bucket != "unclassified":
+                return False
+            if g_res.bucket == "foreign":
+                return False
+            pref = (user_loc_pref or "all").strip().lower()
+            is_remote_job = (
+                g_res.bucket in ("remote_global", "remote_ambiguous", "apac_eligible")
+                or wp == "remote"
+            )
+            if pref == "remote":
+                return is_remote_job
+            if pref == "onsite":
+                return wp != "remote" and g_res.bucket not in ("remote_global", "remote_ambiguous")
+            if pref == "hybrid":
+                return ("hybrid" in wp) or ("hybrid" in loc.lower()) or (
+                    g_res.bucket in ("india_tech", "unclassified", "unclassified_pending") and wp != "remote"
+                )
+            if pref == "india":
+                return g_res.bucket == "india_tech" or (
+                    g_res.bucket in ("unclassified", "unclassified_pending") and wp != "remote"
+                )
+            return True
+    except Exception:
+        pass
+
     bucket = classify_job(title, loc)
     if bucket == "foreign":
         return False

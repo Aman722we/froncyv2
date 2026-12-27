@@ -175,13 +175,31 @@ def build_live_jobs_and_stats(
     plus updated summary texts for Founder_Memory.
     """
     india_jobs: list[dict] = []
+    use_unified = False
+    try:
+        from config import settings
+        use_unified = bool(settings.UNIFIED_JOB_FILTER)
+    except Exception:
+        use_unified = False
     for r in rows:
         d = dict(r)
-        if not matches_user_location_pref("all", d):
-            continue
+        if use_unified:
+            from utils.job_filter import DECISION_ALLOW, is_allowed_on_surface
+            if is_allowed_on_surface(
+                "live_jobs",
+                d.get("title") or "",
+                d.get("location") or "",
+                company_id=d.get("company_id"),
+                is_aggregator=bool(d.get("is_aggregator") is True),
+            ).decision != DECISION_ALLOW:
+                continue
+        else:
+            if not matches_user_location_pref("all", d):
+                continue
+            loc_raw_chk = (d.get("location") or "").strip()
+            if _FOREIGN_REMOTE_RE.search(loc_raw_chk) and "india" not in loc_raw_chk.lower():
+                continue
         loc_raw = (d.get("location") or "").strip()
-        if _FOREIGN_REMOTE_RE.search(loc_raw) and "india" not in loc_raw.lower():
-            continue
         stream = _classify_live_stream(d.get("title") or "")
         yoe = int(d.get("min_yoe") or 0)
         ts = d.get("posted_at") or d.get("first_seen_at")

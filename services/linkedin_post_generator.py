@@ -174,9 +174,17 @@ MOBILE_KEYWORDS = ("mobile", "react native", "flutter", "android", "ios", "maui"
 
 def is_valid_tech_job(job: dict) -> bool:
     """Strictly ensures a job is a genuine software/data/cloud tech role, never non-tech."""
-    title = (job.get("title") or "").strip().lower()
+    title = (job.get("title") or "").strip()
     if not title:
         return False
+    try:
+        from config import settings
+        if settings.UNIFIED_JOB_FILTER:
+            from utils.job_filter import DECISION_ALLOW, evaluate_role_purity
+            return evaluate_role_purity(title).decision == DECISION_ALLOW
+    except Exception:
+        pass
+    title = title.lower()
     if any(nt in title for nt in NON_TECH_EXCLUSIONS):
         return False
         

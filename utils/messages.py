@@ -696,9 +696,20 @@ def compute_manual_job_match(user: dict, job: dict) -> dict:
 
     # Non-tech title filter
     job_title = (job.get("title") or "").lower()
-    NON_TECH = ["marketing", "sales", "account executive", "hr ", "human resources", "recruiter", "finance", "legal", "customer", "advocacy", "content", "copywriter", "business", "operations", "vp ", "chief ", "director ", "counsel"]
-    if any(kw in job_title for kw in NON_TECH) and not any(kw in job_title for kw in ["engineer", "developer"]):
-        raw_score = 0
+    _rfc018_vetoed = False
+    try:
+        from config import settings
+        if settings.UNIFIED_JOB_FILTER:
+            from utils.job_filter import DECISION_DROP, evaluate_role_purity
+            if evaluate_role_purity(job.get("title") or "").decision == DECISION_DROP:
+                raw_score = 0
+                _rfc018_vetoed = True
+    except Exception:
+        pass
+    if not _rfc018_vetoed:
+        NON_TECH = ["marketing", "sales", "account executive", "hr ", "human resources", "recruiter", "finance", "legal", "customer", "advocacy", "content", "copywriter", "business", "operations", "vp ", "chief ", "director ", "counsel"]
+        if any(kw in job_title for kw in NON_TECH) and not any(kw in job_title for kw in ["engineer", "developer"]):
+            raw_score = 0
 
     # Gate 1: Conflicting Title Cap (role_pct == 0) -> Max 25%
     if role_pct == 0:
