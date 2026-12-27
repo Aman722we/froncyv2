@@ -726,7 +726,7 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                 job_ids_sent = [j["id"] for j, _, _ in matched_items]
                 await log_jobs_sent(user["telegram_id"], job_ids_sent, bot_id=bot_id)
                 for jid in job_ids_sent:
-                    await log_instant_alert_sent(user["telegram_id"], jid)
+                    await log_instant_alert_sent(user["telegram_id"], jid, bot_id=bot_id)
 
                 continue
 
@@ -859,13 +859,275 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                 )
 
                 if sent_msg:
-                    await log_instant_alert_sent(user["telegram_id"], job_id)
+                    await log_instant_alert_sent(user["telegram_id"], job_id, bot_id=bot_id)
                     await log_jobs_sent(user["telegram_id"], [job_id], bot_id=bot_id)
 
                 await asyncio.sleep(0.5)
 
         except Exception as e:
             logger.warning(f"Failed to process alerts for user {user_row.get('telegram_id')}: {e}")
+
+    # ── RFC-019 FREE INSTANT ALERTS PREVIEW (B-008) ──
+    free_preview_active_keys: set[tuple[int, int]] = set()
+    if getattr(settings, "FREE_INSTANT_ALERTS_ENABLED", False):
+        if not getattr(settings, "UNIFIED_JOB_FILTER", False):
+            # Fail-closed: log ONCE per cycle (never per user)
+            logger.warning("[FreePreview] disabled=unified_filter_off — refusing to send free instant alerts without UNIFIED_JOB_FILTER=True")
+        else:
+            try:
+                from services.free_alert_service import (
+                    build_free_alert_copy,
+                    build_teaser_copy,
+                    claim_free_alert_slot,
+                    claim_teaser_slot,
+                    has_recent_free_alert,
+                    is_silent_night_ist,
+                    is_user_eligible_for_free_preview,
+                    parse_int_id_set,
+                    rollback_free_alert_slot,
+                    rollback_teaser_slot,
+                )
+                from utils.safe_send import safe_send_message_with_outcome
+                from utils.helpers import format_job_freshness
+                from services.pricing_service import get_pricing_info
+
+                allowed_bot_ids = parse_int_id_set(getattr(settings, "FREE_INSTANT_ALERTS_BOT_IDS", "1"))
+                test_user_ids = parse_int_id_set(getattr(settings, "FREE_INSTANT_ALERTS_TEST_USERS", ""))
+                fp_limit = int(getattr(settings, "FREE_INSTANT_ALERTS_LIMIT", 5))
+                fp_min_score = int(getattr(settings, "FREE_INSTANT_ALERTS_MIN_SCORE", 65))
+                fp_min_gap = int(getattr(settings, "FREE_INSTANT_ALERTS_MIN_GAP_HOURS", 4))
+                night_ist = is_silent_night_ist(now_utc)
+
+                if allowed_bot_ids:
+                    async with pool.acquire() as conn:
+                        fp_rows = await conn.fetch(
+                            """
+                            SELECT telegram_id, bot_id, skills, location_pref, plan,
+                                   experience_level, batch_year, role_pref, is_trial, trial_expires_at,
+                                   notify_instant_alerts, silent_night_mode, alerts_paused_until, is_blocked,
+                                   is_deleted, company_filter_mode,
+                                   COALESCE(free_instant_alerts_used, 0) AS free_instant_alerts_used,
+                                   COALESCE(free_instant_alerts_paywall_shown, FALSE) AS free_instant_alerts_paywall_shown
+                            FROM users
+                            WHERE is_onboarded = TRUE
+                              AND (is_deleted IS NULL OR is_deleted = FALSE)
+                              AND (is_blocked IS NULL OR is_blocked = FALSE)
+                              AND (notify_instant_alerts IS NULL OR notify_instant_alerts = TRUE)
+                              AND (alerts_paused_until IS NULL OR alerts_paused_until < NOW())
+                              AND (plan IS NULL OR plan = 'free')
+                              AND bot_id = ANY($1::int[])
+                            """,
+                            list(allowed_bot_ids),
+                        )
+
+                    gate_stats = {
+                        "eligible_users": 0,
+                        "passed_filter": 0,
+                        "passed_score": 0,
+                        "passed_yoe": 0,
+                        "sent": 0,
+                        "teaser_sent": 0,
+                        "ambiguous": 0,
+                        "rollback": 0,
+                    }
+
+                    pricing_info = await get_pricing_info()
+                    live_price = (pricing_info or {}).get("current_price")
+
+                    from db.manual_jobs import get_recently_sent_jobs
+                    from utils.job_filter import DECISION_ALLOW, is_allowed_on_surface
+
+                    for fp_row in (fp_rows or []):
+                        fp_user = dict(fp_row)
+                        if get_effective_plan(fp_user) != "free":
+                            continue
+                        if not is_user_eligible_for_free_preview(
+                            fp_user, allowed_bot_ids=allowed_bot_ids, test_user_ids=test_user_ids
+                        ):
+                            continue
+
+                        uid = fp_user["telegram_id"]
+                        fp_bot_id = int(fp_user.get("bot_id") or 1)
+                        used = int(fp_user.get("free_instant_alerts_used") or 0)
+                        paywall_shown = bool(fp_user.get("free_instant_alerts_paywall_shown"))
+
+                        if used < fp_limit:
+                            free_preview_active_keys.add((uid, fp_bot_id))
+                        elif paywall_shown:
+                            continue
+
+                        gate_stats["eligible_users"] += 1
+                        async with pool.acquire() as conn:
+                            if await has_recent_free_alert(conn, uid, fp_bot_id, fp_min_gap, now_utc):
+                                continue
+
+                        fp_mutes = all_user_mutes.get(uid, set())
+                        fp_follows = all_user_follows.get(uid, set())
+                        recently_sent = set(await get_recently_sent_jobs(uid, days=14, bot_id=fp_bot_id))
+
+                        candidates = []
+                        user_exp_raw = str(fp_user.get("experience_level", "0")).strip()
+                        u_map = {"0": 0, "1": 1, "2": 2, "2_plus": 3, "3_5": 4, "5_plus": 6, "5+": 6}
+                        u_exp = int(user_exp_raw) if user_exp_raw.isdigit() else u_map.get(user_exp_raw, 0)
+
+                        for job in eligible_jobs:
+                            if job.get("id") in recently_sent:
+                                continue
+                            if not is_job_visible_to_user(fp_user, job, fp_mutes, fp_follows, context="instant", now_utc=now_utc):
+                                continue
+                            if not matches_user_location_pref(fp_user.get("location_pref"), job):
+                                continue
+                            f_res = is_allowed_on_surface(
+                                "instant",
+                                job.get("title") or "",
+                                job.get("location") or "",
+                                company_id=job.get("company_id"),
+                                is_aggregator=bool(job.get("is_aggregator") is True),
+                                user_follows=fp_follows,
+                                india_verified_company_ids=india_verified_company_ids,
+                            )
+                            if f_res.decision != DECISION_ALLOW:
+                                continue
+                            gate_stats["passed_filter"] += 1
+
+                            m = compute_manual_job_match(fp_user, job)
+                            score = int(m.get("score", 0))
+                            if score < fp_min_score or m.get("missing_title_tech"):
+                                continue
+                            gate_stats["passed_score"] += 1
+
+                            min_yoe = int(job.get("min_yoe") or 0)
+                            if (min_yoe - u_exp) > 1:
+                                continue
+                            gate_stats["passed_yoe"] += 1
+                            candidates.append((job, score))
+
+                        if not candidates:
+                            continue
+
+                        candidates.sort(key=lambda x: x[1], reverse=True)
+                        best_job, best_score = candidates[0]
+                        deferred_count = max(0, len(candidates) - 1)
+                        job_id = best_job["id"]
+                        target_app = get_app_for_bot_id(fp_bot_id) or _bot_app
+                        silent_fp = night_ist and fp_user.get("silent_night_mode", True)
+
+                        freshness = format_job_freshness(
+                            best_job.get("posted_at"),
+                            first_seen_at=best_job.get("first_seen_at"),
+                            precision=best_job.get("posted_at_precision"),
+                            source_provider=best_job.get("source_provider"),
+                            now_utc=now_utc,
+                        )
+                        apply_url = (
+                            f"{base_url}/r/{job_id}?uid={uid}&src=free_instant_alert"
+                            if base_url
+                            else (best_job.get("url") or "https://t.me/FroncyJobsBot")
+                        )
+
+                        # Branch A: Free alerts 1..limit
+                        if used < fp_limit:
+                            async with pool.acquire() as conn:
+                                slot = await claim_free_alert_slot(conn, uid, fp_bot_id, job_id, fp_limit)
+                            if slot is None:
+                                continue
+
+                            text, show_unlock = build_free_alert_copy(
+                                job=best_job,
+                                score=best_score,
+                                slot=slot,
+                                limit=fp_limit,
+                                freshness=freshness,
+                                deferred_count=deferred_count,
+                                price_val=live_price,
+                            )
+                            kb_rows = [[
+                                InlineKeyboardButton("🔗 Apply Now", url=apply_url),
+                                InlineKeyboardButton("⚙️ Manage Alerts", callback_data="settings_notifications"),
+                            ]]
+                            if show_unlock:
+                                unlock_label = f"⚡ Unlock Instant Alerts (₹{int(live_price)}/mo)" if live_price else "⚡ Unlock Instant Alerts"
+                                kb_rows.append([InlineKeyboardButton(unlock_label, callback_data="upgrade_pro")])
+
+                            sent_msg, outcome = await safe_send_message_with_outcome(
+                                bot=target_app.bot,
+                                chat_id=uid,
+                                text=text,
+                                parse_mode="MarkdownV2",
+                                reply_markup=InlineKeyboardMarkup(kb_rows),
+                                disable_notification=silent_fp,
+                                disable_web_page_preview=True,
+                                bot_id=fp_bot_id,
+                            )
+                            if outcome == "ok" and sent_msg:
+                                await log_jobs_sent(uid, [job_id], bot_id=fp_bot_id)
+                                gate_stats["sent"] += 1
+                                logger.info(f"[FreePreview] event=free_alert_sent uid={uid} bot_id={fp_bot_id} slot={slot}/{fp_limit} score={best_score}")
+                            elif outcome == "definite_failure":
+                                async with pool.acquire() as conn:
+                                    await rollback_free_alert_slot(conn, uid, fp_bot_id, job_id)
+                                gate_stats["rollback"] += 1
+                                logger.info(f"[FreePreview] event=free_alert_rollback_definite uid={uid} bot_id={fp_bot_id} slot={slot}/{fp_limit}")
+                            else:
+                                # Ambiguous timeout: DO NOT roll back credit, record dedupe so job is never resent
+                                await log_jobs_sent(uid, [job_id], bot_id=fp_bot_id)
+                                gate_stats["ambiguous"] += 1
+                                logger.warning(f"[FreePreview] event=ambiguous uid={uid} bot_id={fp_bot_id} slot={slot}/{fp_limit}")
+
+                        # Branch B: Once-ever Alert #6 teaser (shows real company, role, Apply Now!)
+                        elif not paywall_shown:
+                            async with pool.acquire() as conn:
+                                claimed = await claim_teaser_slot(conn, uid, fp_bot_id)
+                            if not claimed:
+                                continue
+
+                            t_text = build_teaser_copy(
+                                job=best_job,
+                                score=best_score,
+                                limit=fp_limit,
+                                freshness=freshness,
+                                price_val=live_price,
+                            )
+                            unlock_label = f"⚡ Unlock Instant Alerts (₹{int(live_price)}/mo)" if live_price else "⚡ Unlock Instant Alerts"
+                            t_kb = InlineKeyboardMarkup([
+                                [InlineKeyboardButton("🔗 Apply Now", url=apply_url)],
+                                [InlineKeyboardButton(unlock_label, callback_data="upgrade_pro")],
+                                [InlineKeyboardButton("⚙️ Manage Alerts", callback_data="settings_notifications")],
+                            ])
+                            sent_t, t_outcome = await safe_send_message_with_outcome(
+                                bot=target_app.bot,
+                                chat_id=uid,
+                                text=t_text,
+                                parse_mode="MarkdownV2",
+                                reply_markup=t_kb,
+                                disable_notification=silent_fp,
+                                disable_web_page_preview=True,
+                                bot_id=fp_bot_id,
+                            )
+                            if t_outcome == "ok" and sent_t:
+                                await log_jobs_sent(uid, [job_id], bot_id=fp_bot_id)
+                                gate_stats["teaser_sent"] += 1
+                                logger.info(f"[FreePreview] event=teaser_sent uid={uid} bot_id={fp_bot_id} score={best_score}")
+                            elif t_outcome == "definite_failure":
+                                async with pool.acquire() as conn:
+                                    await rollback_teaser_slot(conn, uid, fp_bot_id)
+                                logger.info(f"[FreePreview] event=teaser_rollback_definite uid={uid} bot_id={fp_bot_id}")
+                            else:
+                                await log_jobs_sent(uid, [job_id], bot_id=fp_bot_id)
+                                gate_stats["ambiguous"] += 1
+                                logger.warning(f"[FreePreview] event=ambiguous_teaser uid={uid} bot_id={fp_bot_id}")
+
+                        await asyncio.sleep(0.5)
+
+                    logger.info(
+                        f"[FreePreview] gates eligible={gate_stats['eligible_users']} "
+                        f"filter={gate_stats['passed_filter']} score={gate_stats['passed_score']} "
+                        f"yoe={gate_stats['passed_yoe']} sent={gate_stats['sent']} "
+                        f"teaser={gate_stats['teaser_sent']} ambig={gate_stats['ambiguous']} "
+                        f"rb={gate_stats['rollback']}"
+                    )
+            except Exception as fp_err:
+                logger.warning(f"[FreePreview] loop failed (non-critical): {fp_err}")
 
     # ── FREE USER WEEKLY SAMPLE DROPS (RFC-003) ──
     try:
@@ -894,6 +1156,9 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                 if f_plan != "free":
                     continue
                 f_uid = f_user["telegram_id"]
+                f_bot_check = int(f_user.get("bot_id") or 1)
+                if (f_uid, f_bot_check) in free_preview_active_keys:
+                    continue
 
                 # Find single highest-scoring match >= 80% (RFC-004 visibility & tie-break)
                 f_mutes = all_user_mutes.get(f_uid, set())
@@ -1082,7 +1347,7 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                 )
 
                 if sent_msg:
-                    await log_instant_alert_sent(f_uid, job_id)
+                    await log_instant_alert_sent(f_uid, job_id, bot_id=f_bot_id)
                     await log_jobs_sent(f_uid, [job_id], bot_id=f_bot_id)
                 else:
                     async with pool.acquire() as conn:

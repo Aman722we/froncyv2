@@ -206,6 +206,17 @@ def onboarding_plan_status_message(
             billing_line = f"*{price_phrase}* — renews monthly · Cancel anytime in Settings\\."
         else:
             billing_line = "Renews monthly · Cancel anytime in Settings\\."
+        if getattr(settings, "FREE_INSTANT_ALERTS_ENABLED", False):
+            from services.free_alert_service import format_free_preview_status
+            fp_limit = int(getattr(settings, "FREE_INSTANT_ALERTS_LIMIT", 5))
+            fp_min = int(getattr(settings, "FREE_INSTANT_ALERTS_MIN_SCORE", 65))
+            fp_line = escape_md(format_free_preview_status(0, fp_limit, fp_min))
+            return (
+                "🆓 *Free Plan Active* \\(Daily 9 AM Digest\\)\n\n"
+                f"_{fp_line}_\n\n"
+                f"⚡ *Pro* checks {portal_phrase} regularly and alerts you as matching roles are detected\\.\n"
+                f"{billing_line}"
+            )
         return (
             "🆓 *Free Plan Active* \\(Daily 9 AM Digest\\)\n\n"
             f"⚡ *Pro* checks {portal_phrase} regularly and alerts you as matching roles are detected\\.\n"

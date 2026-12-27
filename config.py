@@ -58,6 +58,15 @@ class Settings(BaseSettings):
     # RFC-018: Unified Job Filtering, Role Purity & Geo-Eligibility Engine (default False for shadow/rollout)
     UNIFIED_JOB_FILTER: bool = False
 
+    # RFC-019: First 5 Instant Alerts Free (B-008) — default False until migration + UNIFIED_JOB_FILTER=true
+    FREE_INSTANT_ALERTS_ENABLED: bool = False
+    FREE_INSTANT_ALERTS_LIMIT: int = 5
+    FREE_INSTANT_ALERTS_MIN_SCORE: int = 65
+    FREE_INSTANT_ALERTS_MIN_GAP_HOURS: int = 4
+    FREE_INSTANT_ALERTS_MAX_PER_CRAWL: int = 1
+    FREE_INSTANT_ALERTS_BOT_IDS: str = "1"
+    FREE_INSTANT_ALERTS_TEST_USERS: str = ""
+
     # Shared Brain / Google Sheets Ecosystem Sync (B-009)
     GOOGLE_SERVICE_ACCOUNT_JSON: str = ""
     COMMAND_SHEET_ID: str = ""
