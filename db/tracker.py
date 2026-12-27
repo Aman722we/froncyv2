@@ -258,16 +258,32 @@ async def log_link_click(telegram_id: int, job_id: int | None, source: str = "ot
         logger.warning(f"Could not log link click (non-critical): {e}")
 
 
-async def log_instant_alert_sent(telegram_id: int, job_id: int) -> None:
-    """Log an instant alert sent to a user."""
+async def log_instant_alert_sent(telegram_id: int, job_id: int, bot_id: int = 1) -> None:
+    """Log an instant alert sent to a user (scoped by bot_id, safe against duplicates)."""
     pool = get_pool()
     try:
         async with pool.acquire() as conn:
             await conn.execute(
-                "INSERT INTO instant_alerts_sent (telegram_id, job_id) VALUES ($1, $2)",
-                telegram_id, job_id
+                """
+                INSERT INTO instant_alerts_sent (telegram_id, bot_id, job_id)
+                VALUES ($1, $2, $3)
+                ON CONFLICT DO NOTHING
+                """,
+                telegram_id, bot_id, job_id
             )
     except Exception as e:
+        # Backward-compat fallback if bot_id column hasn't been migrated yet
+        if "bot_id" in str(e):
+            try:
+                async with pool.acquire() as conn:
+                    await conn.execute(
+                        "INSERT INTO instant_alerts_sent (telegram_id, job_id) VALUES ($1, $2)",
+                        telegram_id, job_id
+                    )
+                return
+            except Exception as e2:
+                logger.warning(f"Could not log instant alert sent (non-critical): {e2}")
+                return
         logger.warning(f"Could not log instant alert sent (non-critical): {e}")
 
 
