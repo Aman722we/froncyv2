@@ -369,11 +369,30 @@ def evaluate_geo_eligibility(
 
     # 6) Generic ambiguous remote ("Remote", "WFH")
     if "remote_ambiguous" in part_buckets:
+        # When location is vague/remote-only (no country specified), check title for explicit foreign city/state
+        if rules["re_foreign_terms"].search(norm_title):
+            return GeoResult(
+                bucket="foreign",
+                allowed_for_india=False,
+                confidence="high",
+                reason="geo_foreign_in_title",
+                rule_version=ver,
+            )
         return GeoResult(
             bucket="remote_ambiguous",
             allowed_for_india=True,
             confidence="low",
             reason="geo_remote_ambiguous",
+            rule_version=ver,
+        )
+
+    # 7) Vague non-country locations like "Hybrid", "Distributed", "Multiple" -> check title for foreign cities/states
+    if rules["re_foreign_terms"].search(norm_title):
+        return GeoResult(
+            bucket="foreign",
+            allowed_for_india=False,
+            confidence="high",
+            reason="geo_foreign_in_title",
             rule_version=ver,
         )
 
