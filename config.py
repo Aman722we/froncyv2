@@ -16,12 +16,26 @@ class Settings(BaseSettings):
     SUPABASE_URL: str = ""
     SUPABASE_KEY: str = ""
 
-    # AI — NVIDIA NIM API
+    # AI — Legacy NVIDIA / Groq vars (kept for backward compatibility)
     NVIDIA_BASE_URL: str = "https://api.groq.com/openai/v1"
     NVIDIA_API_KEY_70B: str
     NVIDIA_API_KEY_8B: str
     NVIDIA_MODEL_70B: str = "openai/gpt-oss-120b"
     NVIDIA_MODEL_8B: str = "llama-3.1-8b-instant"  # Fast text completion model on Groq — not agentic
+
+    # AI — Multi-Provider Free-Tier Router (optional; overrides legacy NVIDIA_* when any key is set)
+    LLM_STRATEGY: str = "fallback"           # "fallback" (ordered) or "round_robin" (public JDs only)
+    LLM_JOB_TIMEOUT_SECONDS: int = 30        # Hard per-job wall-clock cap for extract_job_metadata()
+    LLM_ADMIN_ALERT_COOLDOWN_SECONDS: int = 3600  # Throttle Telegram admin LLM-outage alerts (1/hr)
+    VERCEL_AI_GATEWAY_BASE_URL: str = "https://ai-gateway.vercel.sh/v1"
+    VERCEL_AI_GATEWAY_API_KEY: str = ""
+    VERCEL_AI_GATEWAY_MODEL: str = "openai/gpt-oss-120b"
+    GEMINI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-2.5-flash"   # Set to live free-tier Flash model shown in AI Studio
+    GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
+    GROQ_API_KEY: str = ""
+    GROQ_MODEL: str = "openai/gpt-oss-20b"
 
     # Payments — Razorpay
     RAZORPAY_KEY_ID: str = ""

@@ -5,6 +5,7 @@ and triggers the existing notification pipeline.
 """
 import asyncio
 import re
+from collections import Counter
 from datetime import datetime, timezone
 from loguru import logger
 from db.career_sources import (
@@ -70,7 +71,12 @@ def normalize_job_datetime(raw_dt) -> datetime | None:
     return dt
 
 
-def is_relevant_tech_job(title: str, department: str, location: str) -> bool:
+def is_relevant_tech_job(
+    title: str,
+    department: str,
+    location: str,
+    drop_counts: Counter | None = None,
+) -> bool:
     """
     Gatekeeper function to filter out non-tech roles and non-India/non-Global jobs.
     Uses strict word boundaries so abbreviations like 'ai', 'ui', 'qa' don't match
@@ -92,14 +98,11 @@ def is_relevant_tech_job(title: str, department: str, location: str) -> bool:
             )
             res = evaluate_job_ingestion(title=title, department=dept, location_raw=location or "")
             if res.decision == DECISION_DROP and res.reason in HIGH_CONFIDENCE_DROP_REASONS:
-                logger.debug(
-                    f"[FilterRule v{res.rule_version}] DROP({res.reason}) title='{title[:80]}' loc='{(location or '')[:50]}'"
-                )
+                if drop_counts is not None:
+                    drop_counts[f"DROP({res.reason})"] += 1
                 return False
-            if res.decision != "ALLOW":
-                logger.debug(
-                    f"[FilterRule v{res.rule_version}] {res.decision}({res.reason}) title='{title[:80]}'"
-                )
+            if res.decision != "ALLOW" and drop_counts is not None:
+                drop_counts[f"{res.decision}({res.reason})"] += 1
             return True
     except Exception as _fe:
         logger.warning(f"[FilterRule] fallback to legacy gate: {_fe}")
@@ -146,7 +149,11 @@ def is_relevant_tech_job(title: str, department: str, location: str) -> bool:
     return False
 
 
-async def _save_career_job(normalized_job: dict, source: dict) -> tuple[int | None, str]:
+async def _save_career_job(
+    normalized_job: dict,
+    source: dict,
+    drop_counts: Counter | None = None,
+) -> tuple[int | None, str]:
     """
     Save a new career-page job into the manual_jobs table.
     Returns (job_id, status) where status is 'saved', 'non_tech', 'stale', or 'duplicate'.
@@ -158,7 +165,8 @@ async def _save_career_job(normalized_job: dict, source: dict) -> tuple[int | No
     if not is_relevant_tech_job(
         normalized_job.get("title"), 
         normalized_job.get("department"), 
-        normalized_job.get("location")
+        normalized_job.get("location"),
+        drop_counts=drop_counts,
     ):
         return None, "non_tech"
 
@@ -197,13 +205,16 @@ async def _save_career_job(normalized_job: dict, source: dict) -> tuple[int | No
             normalized_job.get("title", ""),
             description
         )
-    extracted_min_yoe = metadata.get("min_yoe", 0)
+    extracted_min_yoe = metadata.get("min_yoe")
     extracted_max_yoe = metadata.get("max_yoe")
     extracted_salary = metadata.get("salary") or "Not disclosed"
     extracted_workplace = metadata.get("workplace_type") or "On-site"
     extracted_role_category = metadata.get("role_category") or "Software Engineering"
     extracted_role_summary = metadata.get("role_summary") or ""
-    extracted_fresher_friendly = metadata.get("is_fresher_friendly", extracted_min_yoe <= 2)
+    extracted_fresher_friendly = metadata.get(
+        "is_fresher_friendly",
+        (extracted_min_yoe <= 2) if extracted_min_yoe is not None else False,
+    )
 
     clean_job_url = (normalized_job.get("job_url") or normalized_job.get("apply_url") or "").strip()
     if clean_job_url.endswith("/apply"):
@@ -312,13 +323,14 @@ async def sync_one_source(source: dict) -> dict:
 
         new_job_ids = []
         active_ext_ids = []
+        filter_counts: Counter = Counter()
         for job in jobs:
             try:
                 ext_id = str(job.get("external_id") or "")
                 if ext_id:
                     active_ext_ids.append(ext_id)
 
-                new_id, reason = await _save_career_job(job, source)
+                new_id, reason = await _save_career_job(job, source, drop_counts=filter_counts)
                 if new_id:
                     summary["new"] += 1
                     new_job_ids.append(new_id)
@@ -333,6 +345,10 @@ async def sync_one_source(source: dict) -> dict:
             except Exception as e:
                 logger.warning(f"Error saving job '{job.get('title')}' from {company}: {e}")
                 summary["errors"] += 1
+
+        if filter_counts:
+            top_reasons = ", ".join(f"{k}={v}" for k, v in filter_counts.most_common(6))
+            logger.info(f"[FilterRule] {company}: {top_reasons}")
 
         # Circuit breaker / drop rate telemetry: if >90% of board dropped as stale, log warning
         if summary["fetched"] > 10 and (summary["stale_dropped"] / summary["fetched"]) > 0.90:
@@ -403,6 +419,10 @@ async def sync_one_source(source: dict) -> dict:
 
 _SENIOR_LEADING_RE = re.compile(
     r"^(?:senior|sr\.?|staff|principal|lead|director)(?:\s+|$)",
+    re.IGNORECASE,
+)
+_SENIOR_LEVEL_RE = re.compile(
+    r"\b(?:sde\s*[-–]?\s*(?:3|iii)|software\s+(?:development\s+)?engineer\s+(?:3|iii)|engineer\s+iii)\b",
     re.IGNORECASE,
 )
 _SENIOR_ALLOWLIST = (
@@ -508,16 +528,16 @@ def should_suppress_push_alert(
         logger.warning(f"[FilterRule] push gate fallback: {_fe}")
 
     # 1. YOE Gate (universal gap >= 3 when both user_yoe and min_yoe are known;
-    #    unknown min_yoe senior-title fallback stays scoped to <= 1 YOE freshers)
+    #    treat min_yoe None or 0 as potentially unstated for <= 1 YOE freshers so senior titles can't leak)
     user_yoe = _parse_user_yoe(user.get("experience_level"))
     if user_yoe is not None:
         min_yoe = job.get("min_yoe")
-        if min_yoe is not None:
+        if min_yoe is not None and min_yoe > 0:
             if (min_yoe - user_yoe) >= 3 and not has_follow_override:
                 return f"yoe_gap({min_yoe}>={user_yoe}+3)"
         elif user_yoe <= 1:
-            # Title seniority check ONLY when min_yoe is unknown (None)
-            if _SENIOR_LEADING_RE.match(title_raw):
+            # Title seniority check when min_yoe is unknown (None) OR defaulted to 0
+            if _SENIOR_LEADING_RE.match(title_raw) or _SENIOR_LEVEL_RE.search(title_raw):
                 if not any(exc in title_lower for exc in _SENIOR_ALLOWLIST) and not has_follow_override:
                     return "senior_title_unknown_yoe"
 
@@ -889,7 +909,7 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                 )
                 from utils.safe_send import safe_send_message_with_outcome
                 from utils.helpers import format_job_freshness
-                from services.pricing_service import get_pricing_info
+                from services.pricing_service import get_current_pricing
 
                 allowed_bot_ids = parse_int_id_set(getattr(settings, "FREE_INSTANT_ALERTS_BOT_IDS", "1"))
                 test_user_ids = parse_int_id_set(getattr(settings, "FREE_INSTANT_ALERTS_TEST_USERS", ""))
@@ -931,8 +951,12 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                         "rollback": 0,
                     }
 
-                    pricing_info = await get_pricing_info()
-                    live_price = (pricing_info or {}).get("current_price")
+                    try:
+                        pricing_info = await get_current_pricing(pool)
+                        live_price = (pricing_info or {}).get("current_price")
+                    except Exception as _pe:
+                        logger.warning(f"[FreePreview] pricing fetch failed (using no-price fallback): {_pe}")
+                        live_price = None
 
                     from db.manual_jobs import get_recently_sent_jobs
                     from utils.job_filter import DECISION_ALLOW, is_allowed_on_surface
@@ -995,6 +1019,17 @@ async def _notify_users_for_new_jobs(job_ids: list[int]) -> None:
                             if score < fp_min_score or m.get("missing_title_tech"):
                                 continue
                             gate_stats["passed_score"] += 1
+
+                            fp_suppress = should_suppress_push_alert(
+                                fp_user,
+                                job,
+                                m,
+                                fp_follows,
+                                india_verified_company_ids=india_verified_company_ids,
+                                surface="instant",
+                            )
+                            if fp_suppress:
+                                continue
 
                             min_yoe = int(job.get("min_yoe") or 0)
                             if (min_yoe - u_exp) > 1:
@@ -1505,13 +1540,16 @@ async def backfill_empty_skills_jobs(limit: int = 50) -> int:
                     location=loc
                 )
                 skills = metadata.get("skills", [])
-                min_yoe = metadata.get("min_yoe", 0)
+                min_yoe = metadata.get("min_yoe")
                 max_yoe = metadata.get("max_yoe")
                 salary = metadata.get("salary") or "Not disclosed"
                 wpt = metadata.get("workplace_type") or "On-site"
                 cat = metadata.get("role_category") or "Software Engineering"
                 summary = metadata.get("role_summary") or ""
-                fresher = metadata.get("is_fresher_friendly", min_yoe <= 2)
+                fresher = metadata.get(
+                    "is_fresher_friendly",
+                    (min_yoe <= 2) if min_yoe is not None else False,
+                )
 
                 async with pool.acquire() as conn:
                     await conn.execute(

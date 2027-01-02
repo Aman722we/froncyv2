@@ -5,6 +5,7 @@ Uses two separate API keys for Llama 3 8B (Fast) and 70B (Quality).
 Rate limit: 40 RPM per model, no daily cap.
 """
 import asyncio
+import re
 from enum import Enum
 from openai import AsyncOpenAI
 from loguru import logger
@@ -28,6 +29,8 @@ import time
 
 _key_cooldowns = {}
 _dead_keys: set[str] = set()
+_last_provider_errors: dict[str, str] = {}
+_admin_alert_last_sent: dict[str, float] = {}
 _rr_index_8b = 0
 _rr_index_70b = 0
 
@@ -39,24 +42,147 @@ _DEAD_KEY_PHRASES = (
 )
 
 
-def _select_live_keys_and_model(mode: LLMMode) -> tuple[list[str], str, bool]:
-    """Return active (non-dead) API keys and model for the given LLMMode."""
+def _key_label(provider_name: str, api_key: str) -> str:
+    """Safe display label without ever exposing a raw API key."""
+    tail = api_key[-6:] if api_key else "??"
+    return f"{provider_name} (...{tail})"
+
+
+def _build_provider_pool(mode: LLMMode, *, allow_public_free_tier: bool = True) -> list[dict]:
+    """
+    Build ordered provider entries.
+    If any of the 3 multi-provider keys (Vercel / Gemini / Groq) is set, use them in
+    priority order (skipping Gemini when allow_public_free_tier=False for user privacy).
+    Otherwise fall back cleanly to legacy NVIDIA_* env vars.
+    """
+    vercel_key = (getattr(settings, "VERCEL_AI_GATEWAY_API_KEY", "") or "").strip()
+    gemini_key = (getattr(settings, "GEMINI_API_KEY", "") or "").strip()
+    groq_key = (getattr(settings, "GROQ_API_KEY", "") or "").strip()
+
+    if vercel_key or gemini_key or groq_key:
+        pool: list[dict] = []
+        if vercel_key:
+            for k in vercel_key.split(","):
+                tok = k.strip()
+                if tok:
+                    pool.append({
+                        "name": "Vercel AI Gateway",
+                        "base_url": getattr(settings, "VERCEL_AI_GATEWAY_BASE_URL", "https://ai-gateway.vercel.sh/v1"),
+                        "api_key": tok,
+                        "model": getattr(settings, "VERCEL_AI_GATEWAY_MODEL", "openai/gpt-oss-120b"),
+                    })
+        if gemini_key and allow_public_free_tier:
+            for k in gemini_key.split(","):
+                tok = k.strip()
+                if tok:
+                    pool.append({
+                        "name": "Google AI Studio",
+                        "base_url": getattr(settings, "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
+                        "api_key": tok,
+                        "model": getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash"),
+                    })
+        if groq_key:
+            for k in groq_key.split(","):
+                tok = k.strip()
+                if tok:
+                    pool.append({
+                        "name": "Groq",
+                        "base_url": getattr(settings, "GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
+                        "api_key": tok,
+                        "model": getattr(settings, "GROQ_MODEL", "openai/gpt-oss-20b"),
+                    })
+        if pool:
+            return pool
+
+    # Legacy NVIDIA_* pool (backward-compatible)
     if mode == LLMMode.QUALITY:
         keys_str = settings.NVIDIA_API_KEY_70B
         model = settings.NVIDIA_MODEL_70B
-        is_8b = False
     else:
         keys_str = settings.NVIDIA_API_KEY_8B
         model = settings.NVIDIA_MODEL_8B
-        is_8b = True
 
-    keys = [k.strip() for k in keys_str.split(",") if k.strip()]
-    if not keys:
+    keys = [k.strip() for k in (keys_str or "").split(",") if k.strip()]
+    return [
+        {
+            "name": "Legacy LLM",
+            "base_url": settings.NVIDIA_BASE_URL,
+            "api_key": k,
+            "model": model,
+        }
+        for k in keys
+    ]
+
+
+def _select_live_entries(mode: LLMMode, *, allow_public_free_tier: bool = True) -> tuple[list[dict], bool]:
+    """Return active (non-dead) provider entries and is_8b flag for the given LLMMode."""
+    pool = _build_provider_pool(mode, allow_public_free_tier=allow_public_free_tier)
+    if not pool:
         raise ValueError("No API keys configured.")
-    live_keys = [k for k in keys if k not in _dead_keys]
-    if not live_keys:
+    live = [entry for entry in pool if entry["api_key"] not in _dead_keys]
+    if not live:
         raise RuntimeError("All configured LLM API keys are restricted or invalid.")
-    return live_keys, model, is_8b
+    return live, (mode != LLMMode.QUALITY)
+
+
+def _select_live_keys_and_model(mode: LLMMode) -> tuple[list[str], str, bool]:
+    """Backward-compatible wrapper returning (live_keys, primary_model, is_8b)."""
+    live, is_8b = _select_live_entries(mode, allow_public_free_tier=True)
+    return [e["api_key"] for e in live], live[0]["model"], is_8b
+
+
+def _format_provider_error_summary(pool: list[dict]) -> list[str]:
+    lines: list[str] = []
+    for entry in pool:
+        label = _key_label(entry["name"], entry["api_key"])
+        if entry["api_key"] in _dead_keys:
+            detail = _last_provider_errors.get(label, "disabled (restricted/invalid key)")
+        else:
+            detail = _last_provider_errors.get(label, "rate limited / timed out")
+        lines.append(f"• {label}: {detail}")
+    return lines
+
+
+async def _maybe_notify_admin_llm_failure(summary_lines: list[str], reason_key: str) -> None:
+    """
+    Send a throttled warning to the admin's Telegram chat when all LLM providers fail.
+    Never exposes raw API keys and never sends more than once per cooldown window.
+    """
+    token = (getattr(settings, "TELEGRAM_BOT_TOKEN", "") or "").strip()
+    admin_id = getattr(settings, "ADMIN_TELEGRAM_ID", None)
+    if not token or not admin_id:
+        return
+
+    cooldown = max(60, int(getattr(settings, "LLM_ADMIN_ALERT_COOLDOWN_SECONDS", 3600) or 3600))
+    now_m = time.monotonic()
+    last_sent = _admin_alert_last_sent.get(reason_key)
+    if last_sent is not None and (now_m - last_sent) < cooldown:
+        return
+
+    import html
+    import httpx
+
+    status_block = "\n".join(html.escape(line[:180]) for line in summary_lines[:8]) or "• No active LLM keys responded"
+    msg = (
+        "🚨 <b>LLM Alert — All Providers Failing</b>\n\n"
+        "Froncy could not extract job metadata from any configured LLM provider.\n\n"
+        f"<b>Status:</b>\n{status_block}\n\n"
+        "<b>Impact:</b> Crawler kept running with keyword fallback (no freeze).\n"
+        "<b>What to fix:</b> Check API keys, free credits, or model names in Railway variables."
+    )
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as http:
+            resp = await http.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": admin_id, "text": msg, "parse_mode": "HTML"},
+            )
+            if resp.status_code == 200:
+                _admin_alert_last_sent[reason_key] = now_m
+                logger.info(f"Sent throttled admin LLM failure alert (reason={reason_key})")
+            else:
+                logger.warning(f"Admin LLM failure alert HTTP {resp.status_code}")
+    except Exception as notify_err:
+        logger.warning(f"Failed to send admin LLM failure alert: {notify_err}")
 
 
 def _handle_llm_key_error(client, err: Exception) -> str:
@@ -69,14 +195,15 @@ def _handle_llm_key_error(client, err: Exception) -> str:
     err_str = str(err)
     err_lower = err_str.lower()
     used_key = getattr(client, "_used_api_key", None)
+    provider_name = getattr(client, "_used_provider_name", "LLM")
     status_code = getattr(err, "status_code", None)
+    label = _key_label(provider_name, used_key or "")
 
     if status_code in (401, 403) or any(phrase in err_lower for phrase in _DEAD_KEY_PHRASES):
         if used_key:
             _dead_keys.add(used_key)
-        logger.error(
-            f"Disabling restricted/invalid LLM key ending in ...{used_key[-6:] if used_key else '??'}: {err_str}"
-        )
+        _last_provider_errors[label] = f"{status_code or 400} — restricted/invalid ({err_str[:80]})"
+        logger.error(f"Disabling restricted/invalid {label}: {err_str}")
         return "dead_key"
 
     if status_code == 429 or "429" in err_str or "rate limit" in err_lower:
@@ -84,87 +211,112 @@ def _handle_llm_key_error(client, err: Exception) -> str:
         wait_sec = float(match.group(1)) if match else 15.0
         if used_key:
             _key_cooldowns[used_key] = time.time() + wait_sec + 1.0
-        logger.warning(
-            f"LLM Rate limit hit on key ending in ...{used_key[-6:] if used_key else '??'}. Key cooldown {wait_sec + 1.0:.1f}s."
-        )
+        _last_provider_errors[label] = f"429 — rate limit cooldown ({wait_sec + 1.0:.0f}s)"
+        logger.warning(f"LLM Rate limit hit on {label}. Key cooldown {wait_sec + 1.0:.1f}s.")
         return "rate_limit"
 
+    _last_provider_errors[label] = err_str[:100]
     return "other"
 
 
-def _get_client(mode: LLMMode, timeout: float = 60.0) -> tuple[AsyncOpenAI, str]:
-    """Get the appropriate OpenAI client and model name for the mode. Supports round-robin multi-key."""
-    global _rr_index_8b, _rr_index_70b
-
-    keys, model, is_8b = _select_live_keys_and_model(mode)
-    now = time.time()
-    start_idx = _rr_index_8b if is_8b else _rr_index_70b
-
-    selected_key = None
-    for i in range(len(keys)):
-        idx = (start_idx + i) % len(keys)
-        candidate = keys[idx]
-        if _key_cooldowns.get(candidate, 0.0) < now:
-            selected_key = candidate
-            if is_8b:
-                _rr_index_8b = (idx + 1) % len(keys)
-            else:
-                _rr_index_70b = (idx + 1) % len(keys)
-            break
-
-    if not selected_key:
-        # All live keys on cooldown, pick the one freeing up earliest to avoid crashing
-        selected_key = min(keys, key=lambda k: _key_cooldowns.get(k, 0.0))
-
+def _make_openai_client(entry: dict, timeout: float) -> tuple[AsyncOpenAI, str]:
     client = AsyncOpenAI(
-        base_url=settings.NVIDIA_BASE_URL,
-        api_key=selected_key,
+        base_url=entry["base_url"],
+        api_key=entry["api_key"],
         timeout=timeout,
         max_retries=0,
     )
-    client._used_api_key = selected_key
-    return client, model
+    client._used_api_key = entry["api_key"]
+    client._used_provider_name = entry["name"]
+    return client, entry["model"]
 
 
-async def _get_available_client(mode: LLMMode, timeout: float = 60.0) -> tuple[AsyncOpenAI, str]:
+def _get_client(
+    mode: LLMMode,
+    timeout: float = 60.0,
+    *,
+    allow_public_free_tier: bool = True,
+) -> tuple[AsyncOpenAI, str]:
+    """Get an OpenAI-compatible client respecting LLM_STRATEGY ('fallback' or 'round_robin')."""
+    global _rr_index_8b, _rr_index_70b
+
+    entries, is_8b = _select_live_entries(mode, allow_public_free_tier=allow_public_free_tier)
+    now = time.time()
+    strategy = (getattr(settings, "LLM_STRATEGY", "fallback") or "fallback").strip().lower()
+    use_rr = (strategy == "round_robin") and allow_public_free_tier
+    start_idx = (_rr_index_8b if is_8b else _rr_index_70b) % len(entries) if use_rr else 0
+
+    selected = None
+    for i in range(len(entries)):
+        idx = (start_idx + i) % len(entries)
+        candidate = entries[idx]
+        if _key_cooldowns.get(candidate["api_key"], 0.0) < now:
+            selected = candidate
+            if use_rr:
+                if is_8b:
+                    _rr_index_8b = (idx + 1) % len(entries)
+                else:
+                    _rr_index_70b = (idx + 1) % len(entries)
+            break
+
+    if not selected:
+        selected = min(entries, key=lambda e: _key_cooldowns.get(e["api_key"], 0.0))
+
+    return _make_openai_client(selected, timeout=timeout)
+
+
+async def _get_available_client(
+    mode: LLMMode,
+    timeout: float = 60.0,
+    *,
+    allow_public_free_tier: bool = True,
+    max_wait_seconds: float | None = None,
+) -> tuple[AsyncOpenAI, str]:
     """
-    Get the next available OpenAI client using round-robin.
-    If all live keys are on cooldown, waits/sleeps until the earliest key becomes available.
-    Raises RuntimeError immediately if all configured keys are marked dead/restricted.
+    Get the next available OpenAI-compatible client.
+    In 'fallback' mode (default), always tries providers in priority order, switching
+    instantly when a provider is cooling down or disabled.
+    In 'round_robin' mode (public JDs only), rotates across live providers.
+    Respects `max_wait_seconds` so a caller with a wall-clock deadline never hangs.
+    Raises RuntimeError if all keys are dead or cooldown exceeds `max_wait_seconds`.
     """
     global _rr_index_8b, _rr_index_70b
 
-    while True:
-        keys, model, is_8b = _select_live_keys_and_model(mode)
-        now = time.time()
-        start_idx = _rr_index_8b if is_8b else _rr_index_70b
+    deadline = (time.monotonic() + max_wait_seconds) if max_wait_seconds is not None else None
+    strategy = (getattr(settings, "LLM_STRATEGY", "fallback") or "fallback").strip().lower()
+    use_rr = (strategy == "round_robin") and allow_public_free_tier
 
-        selected_key = None
-        for i in range(len(keys)):
-            idx = (start_idx + i) % len(keys)
-            candidate = keys[idx]
-            if _key_cooldowns.get(candidate, 0.0) <= now:
-                selected_key = candidate
-                if is_8b:
-                    _rr_index_8b = (idx + 1) % len(keys)
-                else:
-                    _rr_index_70b = (idx + 1) % len(keys)
+    while True:
+        entries, is_8b = _select_live_entries(mode, allow_public_free_tier=allow_public_free_tier)
+        now = time.time()
+        start_idx = (_rr_index_8b if is_8b else _rr_index_70b) % len(entries) if use_rr else 0
+
+        selected = None
+        for i in range(len(entries)):
+            idx = (start_idx + i) % len(entries)
+            candidate = entries[idx]
+            if _key_cooldowns.get(candidate["api_key"], 0.0) <= now:
+                selected = candidate
+                if use_rr:
+                    if is_8b:
+                        _rr_index_8b = (idx + 1) % len(entries)
+                    else:
+                        _rr_index_70b = (idx + 1) % len(entries)
                 break
 
-        if selected_key:
-            client = AsyncOpenAI(
-                base_url=settings.NVIDIA_BASE_URL,
-                api_key=selected_key,
-                timeout=timeout,
-                max_retries=0,
-            )
-            client._used_api_key = selected_key
-            return client, model
+        if selected:
+            return _make_openai_client(selected, timeout=timeout)
 
-        # All live keys are currently cooling down. Pause and wait!
-        earliest_expiry = min(_key_cooldowns.get(k, 0.0) for k in keys)
+        # All live providers are currently cooling down.
+        earliest_expiry = min(_key_cooldowns.get(e["api_key"], 0.0) for e in entries)
         wait_seconds = max(0.5, earliest_expiry - now)
-        logger.info(f"⏳ All {len(keys)} LLM keys are on cooldown. Pausing scraper for {wait_seconds + 0.5:.1f}s until next key is ready...")
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5 or wait_seconds > remaining:
+                raise RuntimeError("LLM_DEADLINE_EXCEEDED: all live providers cooling down past per-job timeout")
+        logger.info(
+            f"⏳ All {len(entries)} LLM keys are on cooldown. Pausing scraper for {wait_seconds + 0.5:.1f}s until next key is ready..."
+        )
         await asyncio.sleep(wait_seconds + 0.5)
 
 
@@ -512,8 +664,8 @@ async def extract_resume_json(resume_text: str) -> dict:
         Parsed resume dict, or raises RuntimeError on failure
     """
     import json as _json
-    # Resume extraction produces a large JSON output — give it a longer timeout
-    client, model = _get_client(LLMMode.QUALITY, timeout=90.0)
+    # Resume extraction produces a large JSON output — keep private resumes off public free tiers (e.g. Gemini)
+    client, model = _get_client(LLMMode.QUALITY, timeout=90.0, allow_public_free_tier=False)
 
     user_message = f"""Parse this resume into the exact JSON format specified:
 
@@ -545,7 +697,7 @@ Return the JSON now:"""
                 data = _json.loads(result)
             except _json.JSONDecodeError as je:
                 logger.warning(f"JSON syntax error: {je}. Attempting auto-repair with LLM...")
-                fast_client, fast_model = _get_client(LLMMode.FAST)
+                fast_client, fast_model = _get_client(LLMMode.FAST, allow_public_free_tier=False)
                 repair_prompt = f"The following JSON string is invalid. Fix the syntax errors (like missing commas or unescaped quotes) and return ONLY the valid raw JSON. Do not change the content.\n\n{result}"
                 repair_res = await fast_client.chat.completions.create(
                     model=fast_model,
@@ -1002,7 +1154,7 @@ Extract the following fields and output ONLY valid JSON matching this schema:
 
 Field Rules:
 1. "skills": List of 4 to 8 primary technical skills, tools, programming languages, databases, or frameworks explicitly required (e.g. Python, Docker, React, AWS, PostgreSQL). Prioritize concrete technologies over vague buzzwords. NEVER return an empty list: if specific tools are not explicitly listed in the text, extract the core technical and engineering domain skills from the responsibilities and title (e.g. "REST APIs", "SQL", "Cloud Architecture", "System Design", "Git").
-2. "min_yoe": Integer. Absolute minimum years of professional experience required. If entry-level/fresher/grad/0 years/not stated, return 0. If "1-3 years", return 1. If "5+ years", return 5.
+2. "min_yoe": Integer or null. Absolute minimum years of professional experience required. If explicitly entry-level/fresher/new grad/0 years, return 0. If "1-3 years", return 1. If "5+ years", return 5. If NOT stated in the text, return null (do NOT default Senior/Lead/Staff/Principal/III/3 roles to 0).
 3. "max_yoe": Integer or null. Upper bound of experience if given (e.g. 2 for "0-2 years", 3 for "1-3 years"). If open-ended like "3+ years" or not specified, return null.
 4. "salary": String. Disclosed compensation/salary range (e.g. "$120,000 - $140,000", "₹12 - ₹18 LPA"). If none disclosed, return "Not disclosed".
 5. "workplace_type": String. Exactly one of: "Remote", "On-site", "Hybrid". Check title, location, and description.
@@ -1021,22 +1173,40 @@ Field Rules:
 Do NOT include markdown formatting or backticks, just the raw JSON.
 """
 
-    # Do not truncate the JD — pass the full text so no requirements or qualifications are missed
+    # Heading-aware boilerplate trimming (pure Python, safety-guarded; never cuts short JDs or YOE/salary/ITAR)
+    from utils.jd_trimmer import strip_jd_boilerplate
+    trimmed_jd = strip_jd_boilerplate(job_description)
+
     user_message = (
         f"Job Title: {job_title or 'Untitled'}\n"
         f"Location: {location or 'Not specified'}\n"
-        f"Job Description:\n{job_description.strip()}\n\n"
+        f"Job Description:\n{trimmed_jd}\n\n"
         "Return JSON now:"
     )
 
-    keys = [k.strip() for k in settings.NVIDIA_API_KEY_8B.split(",") if k.strip()]
-    max_attempts = max(40, len(keys) * 3)
+    pool_snapshot = _build_provider_pool(LLMMode.FAST, allow_public_free_tier=True)
+    max_attempts = max(12, len(pool_snapshot) * 4)
+    job_budget = float(getattr(settings, "LLM_JOB_TIMEOUT_SECONDS", 30) or 30)
+    deadline = time.monotonic() + max(5.0, job_budget)
+    failure_reason = ""
 
     for attempt in range(max_attempts):
-        # Always get an available client — if all live keys are on cooldown, waits automatically!
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.5:
+            failure_reason = "deadline_exceeded"
+            logger.warning(f"LLM per-job timeout ({job_budget:.0f}s) reached for '{job_title[:60]}'; using fallback.")
+            break
+
+        req_timeout = min(20.0, max(3.0, remaining))
         try:
-            client, model = await _get_available_client(LLMMode.FAST, timeout=45.0)
+            client, model = await _get_available_client(
+                LLMMode.FAST,
+                timeout=req_timeout,
+                allow_public_free_tier=True,
+                max_wait_seconds=remaining,
+            )
         except RuntimeError as e:
+            failure_reason = "deadline_exceeded" if "LLM_DEADLINE_EXCEEDED" in str(e) else "all_keys_dead"
             logger.error(f"Aborting job metadata extraction: {e}")
             break
         try:
@@ -1062,11 +1232,15 @@ Do NOT include markdown formatting or backticks, just the raw JSON.
             if not skills:
                 skills = _infer_fallback_skills(job_title, job_description)
             
-            # Normalize min_yoe
-            try:
-                min_yoe = int(data.get("min_yoe", 0))
-            except (ValueError, TypeError):
-                min_yoe = 0
+            # Normalize min_yoe (preserve None when unstated so senior-title push gate still fires)
+            raw_min_yoe = data.get("min_yoe")
+            if raw_min_yoe is None or str(raw_min_yoe).strip().lower() in ("", "null", "none", "n/a"):
+                min_yoe = None
+            else:
+                try:
+                    min_yoe = int(raw_min_yoe)
+                except (ValueError, TypeError):
+                    min_yoe = None
 
             # Normalize max_yoe
             max_yoe = None
@@ -1099,7 +1273,19 @@ Do NOT include markdown formatting or backticks, just the raw JSON.
             role_category = raw_cat if raw_cat else "Software Engineering"
 
             role_summary = str(data.get("role_summary") or "").strip()
-            is_fresher_friendly = bool(data.get("is_fresher_friendly", min_yoe <= 2))
+            raw_ff = data.get("is_fresher_friendly")
+            if raw_ff is not None:
+                is_fresher_friendly = bool(raw_ff)
+            elif min_yoe is not None:
+                is_fresher_friendly = min_yoe <= 2
+            else:
+                is_fresher_friendly = not bool(
+                    re.search(
+                        r"^(?:senior|sr\.?|staff|principal|lead|director)\b|\b(?:sde\s*[-–]?\s*(?:3|iii)|software\s+(?:development\s+)?engineer\s+(?:3|iii))\b",
+                        job_title or "",
+                        re.IGNORECASE,
+                    )
+                )
                 
             return {
                 "skills": skills,
@@ -1119,16 +1305,20 @@ Do NOT include markdown formatting or backticks, just the raw JSON.
             logger.warning(f"Failed to extract job metadata (attempt {attempt + 1}): {e}")
 
     # Fallback if every attempt failed (total network outage, etc.)
+    if pool_snapshot:
+        summary_lines = _format_provider_error_summary(pool_snapshot)
+        await _maybe_notify_admin_llm_failure(summary_lines, reason_key=failure_reason or "all_failed")
+
     fallback_skills = _infer_fallback_skills(job_title, job_description)
     loc_lower = (location or "").lower()
     return {
         "skills": fallback_skills,
-        "min_yoe": 0,
+        "min_yoe": None,
         "max_yoe": None,
         "salary": "Not disclosed",
         "workplace_type": "Remote" if "remote" in loc_lower else "On-site",
         "role_category": "Software Engineering",
         "role_summary": "",
-        "is_fresher_friendly": True,
+        "is_fresher_friendly": False,
     }
 
