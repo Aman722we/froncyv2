@@ -76,6 +76,7 @@ class TestLLMKeyPool(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
 
         with patch.object(llm_service.settings, "NVIDIA_API_KEY_8B", "dead1_111111,dead2_222222"), \
+             patch.object(llm_service, "_maybe_notify_admin_llm_failure", return_value=None), \
              patch("services.llm_service.AsyncOpenAI", side_effect=_fake_openai):
             res = await llm_service.extract_job_metadata("Python FastAPI developer", "Backend Engineer", "India")
 
